@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.9
+
+- `KeychainVoterKeyStore.deleteLedgerKeys()` and `holdsLedgerKeys`: clear per-poll keys when a deployment starts a new ledger while keeping the device's enclave enrollment (`device-secret:<uid>`). `deleteAll()` also deletes the enrollment; the enclave enrolls a verification only once, so using it on a ledger change forces every participant to verify again.
+
 ## 0.3.0 (prepared; not published)
 
 - Require the original beacon in every receipt and verification call; unsupported receipt formats are rejected.

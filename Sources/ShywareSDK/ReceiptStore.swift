@@ -185,14 +185,52 @@ public class KeychainVoterKeyStore {
         return result as? Data
     }
 
-    /// Deletes all per-poll voter keys for this deployment. Called during
-    /// privacy wipe, same as KeychainReceiptStore.deleteAll().
+    /// Deletes everything this store keeps for the deployment, the device's
+    /// enclave enrollment included: a privacy wipe or sign-out, same as
+    /// KeychainReceiptStore.deleteAll(). Not for a new ledger: see
+    /// deleteLedgerKeys().
     public func deleteAll() {
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
         ]
         SecItemDelete(query as CFDictionary)
+    }
+
+    /// The deployment started a new ledger (its chain was retired): deletes
+    /// the per-poll keys, which belong to ballots that no longer count (an
+    /// old one would make a new vote on the same poll look like a replay),
+    /// and keeps the device's enclave enrollment. That belongs to the
+    /// identity verification, not to a ledger, and the enclave enrolls a
+    /// verification only once: deleting it means verifying again.
+    public func deleteLedgerKeys() {
+        for account in ledgerAccounts() {
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: service,
+                kSecAttrAccount: account,
+            ]
+            SecItemDelete(query as CFDictionary)
+        }
+    }
+
+    /// Whether any per-poll keys are kept (enrollment aside).
+    public var holdsLedgerKeys: Bool { !ledgerAccounts().isEmpty }
+
+    static func isDeviceEnrollment(account: String) -> Bool { account.hasPrefix("device-secret:") }
+
+    private func ledgerAccounts() -> [String] {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecMatchLimit: kSecMatchLimitAll,
+            kSecReturnAttributes: true,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else { return [] }
+        return items.compactMap { $0[kSecAttrAccount as String] as? String }
+            .filter { !Self.isDeviceEnrollment(account: $0) }
     }
 
     public enum VoterKeyStoreError: Error {
