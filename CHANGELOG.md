@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.10
+
+- `EnclaveAttestationClient` seals every call with Oblivious HTTP (RFC 9458) when the shyconfig sets `identity.attestation_service_ohttp_key_config_hex`, posting to the service's `/ohttp` on the same pinned session. No plain fallback; a malformed pin fails the call.
+- `ObliviousHTTP` and `BinaryHTTP` are public, for apps that seal their own requests.
+
 ## 0.3.9
 
 - `KeychainVoterKeyStore.deleteLedgerKeys()` and `holdsLedgerKeys`: clear per-poll keys when a deployment starts a new ledger while keeping the device's enclave enrollment (`device-secret:<uid>`). `deleteAll()` also deletes the enrollment; the enclave enrolls a verification only once, so using it on a ledger change forces every participant to verify again.
