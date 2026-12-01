@@ -112,3 +112,50 @@ final class ObliviousHTTPTests: XCTestCase {
         XCTAssertEqual(identity.attestationServiceOHTTPKeyConfigHex, "0100")
     }
 }
+
+/// Vectors shared with the servers' Node gateways (Populist node/ohttp.cjs, idv-enclave ohttp.cjs).
+final class ObliviousHTTPVectorTests: XCTestCase {
+    private func hex(_ s: String) -> Data { Data(hexString: s)! }
+
+    func testTheRFC9458ResponseOpens() throws {
+        // RFC 9458 Appendix A: exported secret, enc, and the Encapsulated Response.
+        let opened = try ObliviousHTTP.openResponse(hex("c789e7151fcba46158ca84b04464910d86f9013e404feea014e7be4a441f234f857fbd"),
+                                                    enc: hex("4b28f881333e7c164ffc499ad9796f877f4e1051ee6d31bad19dec96c208b472"),
+                                                    secret: SymmetricKey(data: hex("62d87a6ba569ee81014c2641f52bea36")))
+        XCTAssertEqual(opened, hex("0140c8"))
+        XCTAssertEqual(try BinaryHTTP.response(opened).status, 200, "a response may end after its status")
+    }
+
+    func testARequestSealedByTheNodeGatewayCodeOpensWithThisFraming() throws {
+        // Sealed by node/ohttp.cjs with a throwaway key: both sides agree on the
+        // header, the info string, and the Binary HTTP bytes.
+        let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: hex("b8dede03757cb0045bd1c77131ca31630c96abaa1f9f7f19d6af80b7351a1e48"))
+        let sealed = hex("09002000010001186b2a4708633762e4f48ac4c7be39a3f88f09c2c17c2e990afd831b7d9d2a48dc1dfc666720a247e69a80cb560a8eaaef32ce901bd4768dab38fdd2a0a38a598605dbb6bb8fba58a6aa71c4c6bfb686070142b4ce94231f836b7d90c40092a8c0e816702d1068bf9cde78f2f069db565149fa")
+        var recipient = try HPKE.Recipient(privateKey: key, ciphersuite: .init(kem: .Curve25519_HKDF_SHA256, kdf: .HKDF_SHA256, aead: .AES_GCM_128),
+                                           info: Data("message/bhttp request".utf8) + Data([0]) + sealed.prefix(7),
+                                           encapsulatedKey: sealed.subdata(in: 7..<39))
+        XCTAssertEqual(try recipient.open(sealed.dropFirst(39)),
+                       BinaryHTTP.request(method: "GET", authority: "vote.thumbprint.us", path: "/api/x?y=1",
+                                          headers: [("Authorization", "Bearer t")], body: Data()))
+    }
+
+    func testASealOpensAndAForgedResponseFails() throws {
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        let config = Data([0x02, 0x00, 0x20]) + key.publicKey.rawRepresentation + Data([0x00, 0x04, 0x00, 0x01, 0x00, 0x01])
+        let sealed = try ObliviousHTTP.seal(Data("hello".utf8), config: config)
+        XCTAssertEqual(sealed.body.prefix(7), Data([0x02, 0x00, 0x20, 0x00, 0x01, 0x00, 0x01]))
+        var recipient = try HPKE.Recipient(privateKey: key, ciphersuite: .init(kem: .Curve25519_HKDF_SHA256, kdf: .HKDF_SHA256, aead: .AES_GCM_128),
+                                           info: Data("message/bhttp request".utf8) + Data([0]) + sealed.body.prefix(7),
+                                           encapsulatedKey: sealed.body.subdata(in: 7..<39))
+        XCTAssertEqual(try recipient.open(sealed.body.dropFirst(39)), Data("hello".utf8))
+        XCTAssertThrowsError(try sealed.open(Data(repeating: 0, count: 40)))
+    }
+
+    func testResponsesWithFieldsDecode() throws {
+        // node/ohttp.cjs encodeResponse({status: 201, headers: [["content-type","application/json"]], body: "{}"})
+        let response = try BinaryHTTP.response(hex("0140c91e0c636f6e74656e742d74797065106170706c69636174696f6e2f6a736f6e027b7d00"))
+        XCTAssertEqual(response.status, 201)
+        XCTAssertEqual(response.headers.first?.1, "application/json")
+        XCTAssertEqual(response.body, Data("{}".utf8))
+    }
+}
