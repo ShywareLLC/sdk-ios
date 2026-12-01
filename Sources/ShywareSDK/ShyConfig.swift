@@ -175,6 +175,11 @@ public struct IdentityConfig: Codable, Sendable {
     /// shared/default value. See `EnclaveAttestationClient`.
     public let attestationServiceBaseURL: String?
     public let attestationServiceTLSPinSHA256Base64: String?
+    /// The attestation service's Oblivious HTTP key configuration (RFC 9458
+    /// §3, hex). When set, every call to the service is sealed to it and
+    /// posted to the service's /ohttp, so a TLS-terminating edge proxy
+    /// relays ciphertext only.
+    public let attestationServiceOHTTPKeyConfigHex: String?
     enum CodingKeys: String, CodingKey {
         case provider, mode
         case issuerDid = "issuer_did"
@@ -184,15 +189,18 @@ public struct IdentityConfig: Codable, Sendable {
         case byoidPolicy = "byoid_policy"
         case attestationServiceBaseURL = "attestation_service_base_url"
         case attestationServiceTLSPinSHA256Base64 = "attestation_service_tls_pin_sha256_base64"
+        case attestationServiceOHTTPKeyConfigHex = "attestation_service_ohttp_key_config_hex"
     }
     public init(provider: String, mode: String, issuerDid: String? = nil, workflowId: String? = nil,
                 recommendedIdv: String? = nil, kycRequired: Bool = false, byoidPolicy: String? = nil,
-                attestationServiceBaseURL: String? = nil, attestationServiceTLSPinSHA256Base64: String? = nil) {
+                attestationServiceBaseURL: String? = nil, attestationServiceTLSPinSHA256Base64: String? = nil,
+                attestationServiceOHTTPKeyConfigHex: String? = nil) {
         self.provider = provider; self.mode = mode; self.issuerDid = issuerDid
         self.workflowId = workflowId; self.recommendedIdv = recommendedIdv
         self.kycRequired = kycRequired; self.byoidPolicy = byoidPolicy
         self.attestationServiceBaseURL = attestationServiceBaseURL
         self.attestationServiceTLSPinSHA256Base64 = attestationServiceTLSPinSHA256Base64
+        self.attestationServiceOHTTPKeyConfigHex = attestationServiceOHTTPKeyConfigHex
     }
 }
 

@@ -75,6 +75,10 @@ public enum EnclaveAttestationError: Error, LocalizedError {
 public actor EnclaveAttestationClient {
     private let baseURL: String
     private let session: URLSession
+    /// The service's Oblivious HTTP key configuration, when pinned: every
+    /// call is then sealed to it and posted to `baseURL + "/ohttp"` on the
+    /// same pinned session.
+    private let ohttpKeyConfig: Data?
 
     /// No default `baseURL` is provided deliberately: this SDK is shared
     /// across every Shyware voting-type consumer, and each deployment runs
@@ -93,8 +97,13 @@ public actor EnclaveAttestationClient {
     ///   - pinnedSPKISHA256Base64: Base64(SHA-256(SubjectPublicKeyInfo DER))
     ///     of the service's current certificate, required if `pinnedHost`
     ///     is non-nil.
-    public init(baseURL: String, pinnedHost: String? = nil, pinnedSPKISHA256Base64: String? = nil) {
+    ///   - ohttpKeyConfigHex: the service's Oblivious HTTP key configuration
+    ///     (`identity.attestation_service_ohttp_key_config_hex`). When set,
+    ///     requests are sealed to it, with no plain fallback.
+    public init(baseURL: String, pinnedHost: String? = nil, pinnedSPKISHA256Base64: String? = nil, ohttpKeyConfigHex: String? = nil) {
         self.baseURL = baseURL
+        // A malformed pin fails every call (badKeyConfig) rather than going out plain.
+        self.ohttpKeyConfig = ohttpKeyConfigHex.map { Data(hexString: $0) ?? Data() }
         let config = URLSessionConfiguration.ephemeral
         let delegate: URLSessionDelegate? = pinnedHost.map { host in
             EnclaveCertificatePinningDelegate(pinnedHost: host, pinnedSPKISHA256Base64: pinnedSPKISHA256Base64 ?? "")
@@ -191,6 +200,12 @@ public actor EnclaveAttestationClient {
         return signature.key_attestation_sig
     }
 
+    private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        guard let config = ohttpKeyConfig else { return try await session.data(for: request) }
+        guard let gateway = URL(string: baseURL + "/ohttp") else { throw EnclaveAttestationError.invalidURL }
+        return try await ObliviousHTTP.send(request, config: config, gateway: gateway, session: session)
+    }
+
     private func postJSON<T: Decodable>(_ path: String, _ body: [String: String]) async throws -> T {
         guard let url = URL(string: baseURL + path) else {
             throw EnclaveAttestationError.invalidURL
@@ -199,7 +214,7 @@ public actor EnclaveAttestationClient {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await send(req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw EnclaveAttestationError.httpError(statusCode: http.statusCode, body: String(decoding: data, as: UTF8.self))
         }
@@ -237,7 +252,7 @@ public actor EnclaveAttestationClient {
         if let enrollmentSecretHex { body["enrollment_secret"] = enrollmentSecretHex }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await send(req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw EnclaveAttestationError.httpError(statusCode: http.statusCode, body: String(decoding: data, as: UTF8.self))
         }
