@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.11
+
+- Recovery requests carry the device's own presence verdict (`device_presence`) in their App Attest–signed body: whether this app's default route runs through a tunnel, and whether its reduced-accuracy location is inside one of the relay's restricted regions. Only booleans leave the device. It answers a presence challenge the relay issues in responses the client already receives (cover traffic, posture, ballots), bound to the proxy-assessed country, so a request that hops or is replayed is refused.
+- A device that is tunnelling, can't place itself, or is in a restricted region sends nothing: `startVoteRecovery` and `updateBallotReconciled` throw `DevicePresenceRefusal`. `castOrRecoverBallot`'s silent lookup never prompts for location and falls back to casting, so voting is never refused.
+- `DevicePresence.assess(restrictedRegions:allowPrompt:)` and `VotingClient.setDevicePresenceProvider` are public. The app needs `NSLocationWhenInUseUsageDescription`.
+
 ## 0.3.10
 
 - `EnclaveAttestationClient` seals every call with Oblivious HTTP (RFC 9458) when the shyconfig sets `identity.attestation_service_ohttp_key_config_hex`, posting to the service's `/ohttp` on the same pinned session. No plain fallback; a malformed pin fails the call.
