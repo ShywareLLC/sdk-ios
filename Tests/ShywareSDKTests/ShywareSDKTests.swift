@@ -1,4 +1,5 @@
 import XCTest
+import Network
 @testable import ShywareSDK
 
 final class ShywareSDKTests: XCTestCase {
@@ -235,14 +236,42 @@ final class ShywareSDKTests: XCTestCase {
         XCTAssertNil(try KeychainReceiptStore(appId: manifest.app.id, storageScope: scope).load(pollId: "poll"))
     }
 
+    /// A manifest with a posture endpoint, so the client can fetch a presence challenge.
+    private func makePresenceManifest() throws -> ShyConfig {
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(makeManifest(signingRequired: false, signingBackend: "none", writeOnlyOnUntrustedDeviceAttestation: true))) as! [String: Any]
+        var deployment = json["deployment"] as! [String: Any]
+        deployment["posture_endpoint"] = "/posture"
+        json["deployment"] = deployment
+        return try JSONDecoder().decode(ShyConfig.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    private static let postureWithChallenge = Data(#"{"posture":null,"source":"operator","location_assessed":true,"recovery_location_allowed":true,"presence_challenge":"p1.1.abc","restricted_regions":["CU","IR","KP"]}"#.utf8)
+
+    private static func requestBody(_ request: URLRequest) -> Data {
+        var data = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                data.append(contentsOf: buffer.prefix(count))
+            }
+        }
+        return data
+    }
+
     func testRecoveryCreatesAndReusesOnlyTheNewDevicePollKey() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [VotingTestURLProtocol.self]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel(); VotingTestURLProtocol.handler = nil }
-        let client = try VotingClient.from(makeManifest(signingRequired: false, signingBackend: "none", writeOnlyOnUntrustedDeviceAttestation: true), storageScope: UUID().uuidString, session: session)
+        let client = try VotingClient.from(makePresenceManifest(), storageScope: UUID().uuidString, session: session)
+        await client.setDevicePresenceProvider { _, _ in DevicePresenceVerdict(vpnActive: false, locationKnown: true, inRestrictedRegion: false) }
         var publicKeys: [String] = []
         VotingTestURLProtocol.handler = { request in
+            if request.url?.path == "/posture" { return Self.postureWithChallenge }
             XCTAssertEqual(request.url?.path, "/recovery/vote/start")
             var data = request.httpBody ?? Data()
             if let stream = request.httpBodyStream {
@@ -255,9 +284,13 @@ final class ShywareSDKTests: XCTestCase {
                     data.append(contentsOf: buffer.prefix(count))
                 }
             }
-            let body = try JSONSerialization.jsonObject(with: data) as! [String: String]
-            XCTAssertEqual(body["enrollment_session_id"], "enrollment")
-            let publicKey = try XCTUnwrap(body["voter_pub_key"])
+            let body = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            XCTAssertEqual(body["enrollment_session_id"] as? String, "enrollment")
+            let presence = try XCTUnwrap(body["device_presence"] as? [String: Any])
+            XCTAssertEqual(presence["challenge"] as? String, "p1.1.abc")
+            XCTAssertEqual(presence["vpn_active"] as? Bool, false)
+            XCTAssertEqual(presence["in_restricted_region"] as? Bool, false)
+            let publicKey = try XCTUnwrap(body["voter_pub_key"] as? String)
             XCTAssertEqual(publicKey.count, 64)
             XCTAssertNil(body["private_key"])
             publicKeys.append(publicKey)
@@ -271,6 +304,71 @@ final class ShywareSDKTests: XCTestCase {
         await client.clearSession()
         _ = try await client.startVoteRecovery(pollId: poll, enrollmentSessionId: "enrollment")
         XCTAssertNotEqual(publicKeys[0], publicKeys[2])
+    }
+
+    func testRecoverySendsNothingFromATunnelledOrRestrictedDevice() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VotingTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); VotingTestURLProtocol.handler = nil }
+        var sentRecovery = false
+        var assessedRegions: [String] = []
+        VotingTestURLProtocol.handler = { request in
+            if request.url?.path == "/posture" { return Self.postureWithChallenge }
+            sentRecovery = true
+            return Data("{}".utf8)
+        }
+        for (verdict, refusal) in [
+            (DevicePresenceVerdict(vpnActive: true, locationKnown: true, inRestrictedRegion: false), DevicePresenceRefusal.vpnActive),
+            (DevicePresenceVerdict(vpnActive: false, locationKnown: false, inRestrictedRegion: false), .locationUnknown),
+            (DevicePresenceVerdict(vpnActive: false, locationKnown: true, inRestrictedRegion: true), .restrictedRegion),
+        ] {
+            let client = try VotingClient.from(makePresenceManifest(), storageScope: UUID().uuidString, session: session)
+            await client.setDevicePresenceProvider { regions, prompt in
+                assessedRegions = regions
+                XCTAssertTrue(prompt, "an explicit recovery may ask for location")
+                return verdict
+            }
+            do {
+                _ = try await client.startVoteRecovery(pollId: UUID().uuidString, enrollmentSessionId: "enrollment")
+                XCTFail("recovery sent from a refused device")
+            } catch let error as DevicePresenceRefusal {
+                XCTAssertEqual(error, refusal)
+            }
+        }
+        XCTAssertFalse(sentRecovery)
+        XCTAssertEqual(assessedRegions, ["CU", "IR", "KP"])
+    }
+
+    func testRecoveryWithoutAChallengeSendsNothing() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VotingTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); VotingTestURLProtocol.handler = nil }
+        var sentRecovery = false
+        VotingTestURLProtocol.handler = { request in
+            if request.url?.path == "/posture" { return Data(#"{"posture":null,"location_assessed":false,"presence_challenge":""}"#.utf8) }
+            sentRecovery = true
+            return Data("{}".utf8)
+        }
+        let client = try VotingClient.from(makePresenceManifest(), storageScope: UUID().uuidString, session: session)
+        await client.setDevicePresenceProvider { _, _ in DevicePresenceVerdict(vpnActive: false, locationKnown: true, inRestrictedRegion: false) }
+        do {
+            _ = try await client.startVoteRecovery(pollId: UUID().uuidString, enrollmentSessionId: "enrollment")
+            XCTFail("recovery sent without a presence challenge")
+        } catch let error as DevicePresenceRefusal {
+            XCTAssertEqual(error, .unassessedNetwork)
+        }
+        XCTAssertFalse(sentRecovery)
+    }
+
+    func testTunnelClassificationIgnoresOrdinaryInterfaces() {
+        XCTAssertTrue(DevicePresence.isTunnel(name: "utun4", type: .other))
+        XCTAssertTrue(DevicePresence.isTunnel(name: "ipsec0", type: .other))
+        XCTAssertTrue(DevicePresence.isTunnel(name: "ppp0", type: .other))
+        XCTAssertFalse(DevicePresence.isTunnel(name: "en0", type: .wifi))
+        XCTAssertFalse(DevicePresence.isTunnel(name: "pdp_ip0", type: .cellular))
+        XCTAssertFalse(DevicePresence.isTunnel(name: "en1", type: .wiredEthernet))
     }
 
     func testAppAttestRegistrationUsesFreshAuthentication() async throws {

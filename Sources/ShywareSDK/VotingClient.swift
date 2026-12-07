@@ -92,6 +92,15 @@ public actor VotingClient {
     private let firebaseIDTokenProvider: ShyFirebaseIDTokenProvider?
     private let enclaveClient: EnclaveAttestationClient?
     private var voteRecoverySessions: [String: String] = [:]
+    /// The relay's latest presence challenge and restricted regions, carried in
+    /// responses this client already receives (cover traffic, posture, ballots).
+    private var presenceChallenge: String?
+    private var restrictedRegions: [String] = []
+    /// Assesses this device (DevicePresence.assess by default); the Bool says
+    /// whether it may prompt for location (only for an explicit recovery).
+    private var devicePresenceProvider: @Sendable ([String], Bool) async -> DevicePresenceVerdict = { regions, prompt in
+        await DevicePresence.assess(restrictedRegions: regions, allowPrompt: prompt)
+    }
     private var sessionReceipts: [String: BallotReceipt] = [:]
     private var sessionVoterKeys: [String: Curve25519.Signing.PrivateKey] = [:]
 
@@ -214,6 +223,30 @@ public actor VotingClient {
         if response["location_assessed"] != nil || response["recovery_location_allowed"] != nil {
             signals.network.hostile = !(response["location_assessed"] as? Bool == true && response["recovery_location_allowed"] as? Bool == true)
         }
+        if let challenge = response["presence_challenge"] as? String {
+            presenceChallenge = challenge.isEmpty ? nil : challenge
+        }
+        if let regions = response["restricted_regions"] as? [String] {
+            restrictedRegions = regions
+        }
+    }
+
+    /// Replaces the device presence assessment (tests, or an app's own).
+    public func setDevicePresenceProvider(_ provider: @escaping @Sendable ([String], Bool) async -> DevicePresenceVerdict) {
+        devicePresenceProvider = provider
+    }
+
+    /// The `device_presence` verdict for a recovery request, assessed now.
+    /// Throws, and nothing is sent, when this device is tunnelling, can't
+    /// place itself, or is inside a restricted region (DevicePresence.swift).
+    private func devicePresenceBody(allowPrompt: Bool) async throws -> [String: Any] {
+        if presenceChallenge == nil { await fetchOperatorPosture() }
+        guard let challenge = presenceChallenge else { throw DevicePresenceRefusal.unassessedNetwork }
+        let verdict = await devicePresenceProvider(restrictedRegions, allowPrompt)
+        if verdict.vpnActive { throw DevicePresenceRefusal.vpnActive }
+        if !verdict.locationKnown { throw DevicePresenceRefusal.locationUnknown }
+        if verdict.inRestrictedRegion { throw DevicePresenceRefusal.restrictedRegion }
+        return verdict.body(challenge: challenge)
     }
 
     // MARK: - Posture
@@ -236,6 +269,9 @@ public actor VotingClient {
         guard let (data, _) = try? await session.data(for: req),
               let override = try? JSONDecoder().decode(PostureOverride.self, from: data)
         else { return }
+        if let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            applyRecoveryLocation(fields)
+        }
         operatorPosture = override.posture
     }
 
@@ -743,6 +779,8 @@ public actor VotingClient {
         newChoices: [String],
         diditSessionId: String
     ) async throws -> BallotResult? {
+        // Assessed first: a device that fails sends nothing, not even to the enclave.
+        let presence = try await devicePresenceBody(allowPrompt: voteRecoverySessions[pollId] != nil)
         let nonce = randomHex(32)
 
         // Same per-poll keypair castBallot/updateBallot already use —
@@ -783,6 +821,7 @@ public actor VotingClient {
             "voter_pub_key": voterPubKeyHex,
             "voter_sig": voterSig.base64EncodedString(),
             "idv_attestation_sig": attestation.signature.base64EncodedString(),
+            "device_presence": presence,
         ]
 
         // The relay forwards the enrollment session to the enclave only for
@@ -829,16 +868,21 @@ public actor VotingClient {
         if manifest.deployment.defaultPosture == "coercion_resistant" || !signals.deviceAttestation.trusted || signals.network.hostile {
             return try await castBallot(pollId: pollId, choice: choice, input: input, diditSessionId: diditSessionId)
         }
-        if let recovered = try await updateBallotReconciled(pollId: pollId, newChoices: [choice], diditSessionId: diditSessionId) {
-            return recovered
-        }
+        // The silent lookup for an existing vote never prompts for location and
+        // never blocks a vote: a device that can't pass presence just casts.
+        do {
+            if let recovered = try await updateBallotReconciled(pollId: pollId, newChoices: [choice], diditSessionId: diditSessionId) {
+                return recovered
+            }
+        } catch is DevicePresenceRefusal {}
         return try await castBallot(pollId: pollId, choice: choice, input: input, diditSessionId: diditSessionId)
     }
 
     public func startVoteRecovery(pollId: String, enrollmentSessionId: String) async throws -> VoteRecoverySession {
         let key = try voterKey(for: pollId)
         let publicKey = key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
-        return try await post("/recovery/vote/start", body: ["scoping_id": pollId, "enrollment_session_id": enrollmentSessionId, "voter_pub_key": publicKey])
+        let presence = try await devicePresenceBody(allowPrompt: true)
+        return try await post("/recovery/vote/start", body: ["scoping_id": pollId, "enrollment_session_id": enrollmentSessionId, "voter_pub_key": publicKey, "device_presence": presence])
     }
 
     public func setVoteRecoverySession(pollId: String, sessionId: String) {
@@ -999,6 +1043,20 @@ public actor VotingClient {
 }
 
 // MARK: - Errors
+
+/// Why this device refused to send a recovery request (DevicePresence.swift).
+public enum DevicePresenceRefusal: Error, LocalizedError, Equatable {
+    case unassessedNetwork, vpnActive, locationUnknown, restrictedRegion
+
+    public var errorDescription: String? {
+        switch self {
+        case .unassessedNetwork: return "Recovery isn't available on this network right now. Try again in a moment."
+        case .vpnActive: return "Turn off your VPN to recover your vote."
+        case .locationUnknown: return "Recovering a vote needs your approximate location. Allow it in Settings."
+        case .restrictedRegion: return "Recovering a vote isn't available in this region. Your vote still counts."
+        }
+    }
+}
 
 public enum ShywareError: Error, LocalizedError {
     case invalidManifest(String)
