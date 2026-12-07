@@ -539,7 +539,7 @@ public actor VotingClient {
         let voterKey = try voterKey(for: pollId)
         let voterPubKeyHex = voterKey.publicKey.rawRepresentation
             .map { String(format: "%02x", $0) }.joined()
-        let deviceMessage = Data((nonce + ":" + pollId).utf8)
+        let deviceMessage = BallotSigMessage.cast(nonce: nonce, pollId: pollId, choices: [choice])
         let voterSig = try voterKey.signature(for: deviceMessage)
 
         // identity_hash is enclave-attested (sha256(didit_document_key ||
@@ -608,8 +608,8 @@ public actor VotingClient {
     /// `voter_pub_key`, so a different key here would register as a
     /// different voter entirely, not an update to the existing one.
     ///
-    /// Device signature message is `"update:" + newNonce + ":" + pollId`
-    /// (matches `ballotrules.BallotUpdateDeviceSigMessage` in
+    /// Device signature message is `"update:" + newNonce + ":" + pollId + ":"`
+    /// plus the encoded new choices (matches `ballotrules.BallotUpdateDeviceSigMessage` in
     /// ShywareLLC/core/protocol/ballotrules/ballotrules.go) — the "update:"
     /// prefix is what stops a cast-time signature being replayed as an update.
     public func buildBallotUpdate(
@@ -623,7 +623,7 @@ public actor VotingClient {
         let voterKey = try voterKey(for: pollId)
         let voterPubKeyHex = voterKey.publicKey.rawRepresentation
             .map { String(format: "%02x", $0) }.joined()
-        let deviceMessage = Data(("update:" + nonce + ":" + pollId).utf8)
+        let deviceMessage = BallotSigMessage.update(nonce: nonce, pollId: pollId, choices: newChoices)
         let voterSig = try voterKey.signature(for: deviceMessage)
 
         // identity_hash is enclave-attested -- see buildBallot's identical comment above.
@@ -793,7 +793,7 @@ public actor VotingClient {
         let voterKey = try voterKey(for: pollId)
         let voterPubKeyHex = voterKey.publicKey.rawRepresentation
             .map { String(format: "%02x", $0) }.joined()
-        let deviceMessage = Data(("update:" + nonce + ":" + pollId).utf8)
+        let deviceMessage = BallotSigMessage.update(nonce: nonce, pollId: pollId, choices: newChoices)
         let voterSig = try voterKey.signature(for: deviceMessage)
 
         guard let attestation = try await attestBallotKey(pollId: pollId, voterPubKeyHex: voterPubKeyHex, diditSessionId: diditSessionId) else {
