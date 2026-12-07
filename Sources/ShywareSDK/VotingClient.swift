@@ -885,6 +885,49 @@ public actor VotingClient {
         return try await post("/recovery/vote/start", body: ["scoping_id": pollId, "enrollment_session_id": enrollmentSessionId, "voter_pub_key": publicKey, "device_presence": presence])
     }
 
+    // MARK: - Approving a browser (relay web_session.go)
+
+    /// Browsers signed in to this account that are waiting for this app's
+    /// approval. Their codes are shown only in the browser.
+    public func pendingWebSessions() async throws -> [PendingWebSession] {
+        struct List: Decodable { let sessions: [PendingWebSession] }
+        let data = try await webSessionRequest("/web-sessions/pending", body: [:])
+        return try JSONDecoder().decode(List.self, from: data).sessions
+    }
+
+    /// Approves a waiting browser with the code it shows, under the same trust
+    /// as recovery: App Attest over the request and this device's presence
+    /// verdict. The browser may then change, withdraw or recover votes for
+    /// about ten minutes. Throws `DevicePresenceRefusal` (nothing sent) when
+    /// this device can't vouch for where it is.
+    public func approveWebSession(id: String, code: String) async throws {
+        let presence = try await devicePresenceBody(allowPrompt: true)
+        _ = try await webSessionRequest("/web-sessions/approve", body: ["session_id": id, "code": code, "device_presence": presence])
+    }
+
+    /// Refuses a waiting browser.
+    public func denyWebSession(id: String) async throws {
+        _ = try await webSessionRequest("/web-sessions/deny", body: ["session_id": id])
+    }
+
+    private func webSessionRequest(_ path: String, body: [String: Any]) async throws -> Data {
+        let submitBase = manifest.api.submitBaseURL ?? manifest.api.baseURL
+        let base = submitBase.hasSuffix("/") ? String(submitBase.dropLast()) : submitBase
+        guard let url = URL(string: base + path) else { throw ShywareError.invalidInput("Invalid URL") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        req.httpBody = bodyData
+        try await injectAuth(&req, requestData: bodyData)
+        let (data, response) = try await session.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw ShywareError.apiError(message ?? "HTTP \(http.statusCode)")
+        }
+        return data
+    }
+
     public func setVoteRecoverySession(pollId: String, sessionId: String) {
         voteRecoverySessions[pollId] = sessionId
     }
@@ -1039,6 +1082,25 @@ public actor VotingClient {
         guard (200..<300).contains(http.statusCode) else {
             throw ShywareError.apiError("HTTP \(http.statusCode)")
         }
+    }
+}
+
+// MARK: - Web sessions
+
+/// A browser waiting for this app's approval (VotingClient.approveWebSession).
+public struct PendingWebSession: Decodable, Sendable, Equatable, Identifiable {
+    public let sessionId: String
+    public let createdAt: Date
+    public let expiresAt: Date
+    public var id: String { sessionId }
+
+    enum CodingKeys: String, CodingKey { case sessionId = "session_id", createdAt = "created_at", expiresAt = "expires_at" }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        createdAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .createdAt)))
+        expiresAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .expiresAt)))
     }
 }
 

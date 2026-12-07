@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.12
+
+- Approving a browser: `pendingWebSessions()`, `approveWebSession(id:code:)` and `denyWebSession(id:)` (relay `/web-sessions/*`). A browser signed in to the same account opens a session and shows a two-digit code; the app approves it under the same trust as recovery (App Attest over the body plus the device's presence verdict), and the browser may then change, withdraw or recover votes for about ten minutes. `PendingWebSession` is public.
+
 ## 0.3.11
 
 - Recovery requests carry the device's own presence verdict (`device_presence`) in their App Attest–signed body: whether this app's default route runs through a tunnel, and whether its reduced-accuracy location is inside one of the relay's restricted regions. Only booleans leave the device. It answers a presence challenge the relay issues in responses the client already receives (cover traffic, posture, ballots), bound to the proxy-assessed country, so a request that hops or is replayed is refused.
