@@ -420,13 +420,27 @@ public struct Tally: Codable, Sendable {
 public struct VoteRecord: Codable, Sendable {
     public let ballotId: String
     public let choices: [String]
+    /// sha256("partition-migration-auth:" + voter_pub_key + ":" + poll): the
+    /// key that cast this ballot, committed without revealing it.
+    public let voterPubKeyHash: String?
+    /// True once a later ballot from the same key replaced this one.
+    public let superseded: Bool
     enum CodingKeys: String, CodingKey {
         case ballotId = "ballot_id"
         case choices
+        case voterPubKeyHash = "voter_pub_key_hash"
+        case superseded
     }
 
     enum AlternateKeys: String, CodingKey {
         case ballotId
+    }
+
+    public init(ballotId: String, choices: [String], voterPubKeyHash: String? = nil, superseded: Bool = false) {
+        self.ballotId = ballotId
+        self.choices = choices
+        self.voterPubKeyHash = voterPubKeyHash
+        self.superseded = superseded
     }
 
     public init(from decoder: Decoder) throws {
@@ -434,11 +448,15 @@ public struct VoteRecord: Codable, Sendable {
         if let ballotId = try values.decodeIfPresent(String.self, forKey: .ballotId) {
             self.ballotId = ballotId
             self.choices = try values.decodeIfPresent([String].self, forKey: .choices) ?? []
+            self.voterPubKeyHash = try values.decodeIfPresent(String.self, forKey: .voterPubKeyHash)
+            self.superseded = try values.decodeIfPresent(Bool.self, forKey: .superseded) ?? false
             return
         }
         let alternate = try decoder.container(keyedBy: AlternateKeys.self)
         self.ballotId = try alternate.decode(String.self, forKey: .ballotId)
         self.choices = []
+        self.voterPubKeyHash = nil
+        self.superseded = false
     }
 }
 

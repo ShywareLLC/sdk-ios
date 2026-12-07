@@ -214,6 +214,14 @@ public class KeychainVoterKeyStore {
         }
     }
 
+    /// Poll IDs this device holds a voting key for (enrollment and the
+    /// vote-share grant key aside).
+    public func ledgerPollIds() -> [String] {
+        ledgerAccounts().filter { $0 != Self.voteShareGrantAccount }.sorted()
+    }
+
+    static let voteShareGrantAccount = "vote-share-grants"
+
     /// Whether any per-poll keys are kept (enrollment aside).
     public var holdsLedgerKeys: Bool { !ledgerAccounts().isEmpty }
 

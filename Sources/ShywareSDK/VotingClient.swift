@@ -156,6 +156,8 @@ public actor VotingClient {
         self.manifest = manifest
         self.signals = .untrusted
         self.receiptStore = KeychainReceiptStore(appId: manifest.app.id, storageScope: storageScope)
+        // Earlier releases kept ballot receipts in the Keychain; erase them.
+        self.receiptStore.deleteAll()
         self.voterKeyStore = KeychainVoterKeyStore(appId: manifest.app.id, storageScope: storageScope)
         self.session = session
         self.assertionProvider = assertionProvider
@@ -465,6 +467,34 @@ public actor VotingClient {
     public func getVotes(_ id: String) async throws -> [VoteRecord] {
         let response: VotesResponse = try await get("/polls/\(id)/votes")
         return response.votes
+    }
+
+    // MARK: - Your own ballot
+
+    /// Your current ballot on the ledger for `pollId`, found with the per-poll
+    /// key that cast it: each ballot record carries
+    /// sha256("partition-migration-auth:" + voter_pub_key + ":" + poll), and
+    /// only this device holds the key. Reads the poll's public records; the key
+    /// never leaves the device and no server says which ballot is yours.
+    /// Returns nil when this device holds no key for the poll, or the key has
+    /// no current ballot (never cast, withdrawn, still queued, or cast from
+    /// another device). Write-only posture reads nothing back.
+    public func findMyBallot(pollId: String) async throws -> VoteRecord? {
+        if effectivePosture().writeOnly { return nil }
+        guard let key = try voterKeyStore.existingKey(forPollId: pollId) else { return nil }
+        let votes = try await getVotes(pollId)
+        return Self.ownBallot(in: votes, publicKeyHex: key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined(), pollId: pollId)
+    }
+
+    public static func ballotOwnerCommitment(publicKeyHex: String, pollId: String) -> String {
+        SHA256.hash(data: Data("partition-migration-auth:\(publicKeyHex):\(pollId)".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func ownBallot(in votes: [VoteRecord], publicKeyHex: String, pollId: String) -> VoteRecord? {
+        let commitment = ballotOwnerCommitment(publicKeyHex: publicKeyHex, pollId: pollId)
+        let mine = votes.filter { $0.voterPubKeyHash == commitment && !$0.superseded }
+        return mine.count == 1 ? mine[0] : nil
     }
 
     // MARK: - Beacon
@@ -946,10 +976,10 @@ public actor VotingClient {
         )
     }
 
+    /// This session's receipt for an in-flight cast, if any. Nothing is read
+    /// from storage: receipts are no longer kept.
     public func loadReceipt(pollId: String) throws -> BallotReceipt? {
-        if let receipt = sessionReceipts[pollId] { return receipt }
-        guard !effectivePosture().writeOnly else { return nil }
-        return try receiptStore.load(pollId: pollId)
+        sessionReceipts[pollId]
     }
 
     public func clearSession(deletePersisted: Bool = false) async {
@@ -964,9 +994,18 @@ public actor VotingClient {
         }
     }
 
+    /// Kept for this session only (an in-flight cast's confirmation). No
+    /// device keeps a record of its votes: the ledger is the record, and
+    /// `findMyBallot` reads it with the per-poll key.
     private func remember(_ receipt: BallotReceipt) {
         sessionReceipts[receipt.pollId] = receipt
-        if !effectivePosture().writeOnly { try? receiptStore.save(receipt) }
+    }
+
+    /// Polls this device holds a signing key for: the polls it voted in, as
+    /// participation without direction. Read each one's position with
+    /// `findMyBallot(pollId:)`.
+    public func pollIdsWithKeys() -> [String] {
+        voterKeyStore.ledgerPollIds()
     }
 
     private func voterKey(for pollId: String) throws -> Curve25519.Signing.PrivateKey {
