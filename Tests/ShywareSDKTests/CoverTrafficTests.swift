@@ -35,4 +35,21 @@ final class CoverTrafficTests: XCTestCase {
         await dispatch.stop()
         do { _ = try await dispatch.submit(kind: "update", body: Data("{}".utf8)); XCTFail("Stopped dispatcher accepted a vote") } catch {}
     }
+
+    func testOtherSubmittersReuseTheSchedulerWithTheirOwnKinds() async throws {
+        let observed = ObservedTransport()
+        let dispatch = try CoverTrafficAdapter(ratePerMinute: 0.01, kinds: ["authority_action"]) { await observed.send($0) }
+        await dispatch.start()
+        do { _ = try await dispatch.submit(kind: "cast", body: Data("{}".utf8)); XCTFail("A kind outside this dispatcher's set was accepted") } catch {}
+        let request = Task { try await dispatch.submit(kind: "authority_action", body: Data(#"{"action":"x"}"#.utf8)) }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        await dispatch.tick()
+        _ = try await request.value
+        await dispatch.tick()
+        let kinds = try await observed.kinds()
+        XCTAssertEqual(kinds, ["authority_action", "dummy"])
+        await dispatch.stop()
+        XCTAssertThrowsError(try CoverTrafficAdapter(kinds: ["dummy"]) { _ in Data() })
+        XCTAssertThrowsError(try CoverTrafficAdapter(kinds: []) { _ in Data() })
+    }
 }
