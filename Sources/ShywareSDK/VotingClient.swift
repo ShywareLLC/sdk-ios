@@ -941,14 +941,19 @@ public actor VotingClient {
         return try JSONDecoder().decode(List.self, from: data).sessions
     }
 
-    /// Approves a waiting browser with the code it shows, under the same trust
-    /// as recovery: App Attest over the request and this device's presence
-    /// verdict. The browser may then change, withdraw or recover votes for
-    /// about ten minutes. Throws `DevicePresenceRefusal` (nothing sent) when
-    /// this device can't vouch for where it is.
-    public func approveWebSession(id: String, code: String) async throws {
-        let presence = try await devicePresenceBody(allowPrompt: true)
-        _ = try await webSessionRequest("/web-sessions/approve", body: ["session_id": id, "code": code, "device_presence": presence])
+    /// Approves a waiting browser with the code it shows, under App Attest
+    /// over the request and this device's presence verdict, whatever it says.
+    /// In a location-gated deployment the relay decides what the approval
+    /// grants: from outside the restricted regions the browser may vote, see
+    /// and change votes for an hour (recovery only in its first ten minutes);
+    /// from inside one, tunnelling or unplaced, it may only vote, write-only.
+    /// Throws `DevicePresenceRefusal.unassessedNetwork` (nothing sent) when the
+    /// relay issued no presence challenge.
+    @discardableResult
+    public func approveWebSession(id: String, code: String) async throws -> WebSessionApproval {
+        guard let presence = await castPresenceBody() else { throw DevicePresenceRefusal.unassessedNetwork }
+        let data = try await webSessionRequest("/web-sessions/approve", body: ["session_id": id, "code": code, "device_presence": presence])
+        return (try? JSONDecoder().decode(WebSessionApproval.self, from: data)) ?? WebSessionApproval(writeOnly: false, approvedUntil: nil, allowedActions: [])
     }
 
     /// Refuses a waiting browser.
@@ -1141,6 +1146,33 @@ public actor VotingClient {
 }
 
 // MARK: - Web sessions
+
+/// What the relay granted a browser this app approved.
+public struct WebSessionApproval: Decodable, Equatable {
+    /// True when the browser may only vote, write-only (this device was inside
+    /// a restricted region, tunnelling, or couldn't place itself).
+    public let writeOnly: Bool
+    /// Unix seconds.
+    public let approvedUntil: Int64?
+    public let allowedActions: [String]
+
+    public init(writeOnly: Bool, approvedUntil: Int64?, allowedActions: [String]) {
+        self.writeOnly = writeOnly
+        self.approvedUntil = approvedUntil
+        self.allowedActions = allowedActions
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case writeOnly = "write_only", approvedUntil = "approved_until", allowedActions = "allowed_actions"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        writeOnly = try c.decodeIfPresent(Bool.self, forKey: .writeOnly) ?? false
+        approvedUntil = try c.decodeIfPresent(Int64.self, forKey: .approvedUntil)
+        allowedActions = try c.decodeIfPresent([String].self, forKey: .allowedActions) ?? []
+    }
+}
 
 /// A browser waiting for this app's approval (VotingClient.approveWebSession).
 public struct PendingWebSession: Decodable, Sendable, Equatable, Identifiable {
