@@ -949,11 +949,34 @@ public actor VotingClient {
     /// from inside one, tunnelling or unplaced, it may only vote, write-only.
     /// Throws `DevicePresenceRefusal.unassessedNetwork` (nothing sent) when the
     /// relay issued no presence challenge.
+    ///
+    /// When the browser sent a key (`browserKey`) and this device is enrolled
+    /// for `userId`, the approval also carries a credential from the enclave
+    /// under this device's verification that ends with the approval, sealed to
+    /// that browser (BrowserDelegation): the browser votes without a scan of
+    /// its own. If that fails the approval still goes through, and the browser
+    /// verifies on its own.
     @discardableResult
-    public func approveWebSession(id: String, code: String) async throws -> WebSessionApproval {
+    public func approveWebSession(id: String, code: String, userId: String? = nil, browserKey: String? = nil) async throws -> WebSessionApproval {
         guard let presence = await castPresenceBody() else { throw DevicePresenceRefusal.unassessedNetwork }
-        let data = try await webSessionRequest("/web-sessions/approve", body: ["session_id": id, "code": code, "device_presence": presence])
+        var body: [String: Any] = ["session_id": id, "code": code, "device_presence": presence]
+        if let credential = await delegatedCredential(sessionId: id, userId: userId, browserKey: browserKey) {
+            body["credential"] = credential
+        }
+        let data = try await webSessionRequest("/web-sessions/approve", body: body)
         return (try? JSONDecoder().decode(WebSessionApproval.self, from: data)) ?? WebSessionApproval(writeOnly: false, approvedUntil: nil, allowedActions: [])
+    }
+
+    /// A browser's borrowed credential lasts as long as the relay's longest approval.
+    public static let browserDelegationSeconds: TimeInterval = 60 * 60
+
+    private func delegatedCredential(sessionId: String, userId: String?, browserKey: String?) async -> String? {
+        guard let userId, let browserKey, BrowserDelegation.browserKey(browserKey) != nil,
+              let enclaveClient, let device = deviceSecret(for: userId) else { return nil }
+        let until = ISO8601DateFormatter().string(from: Date().addingTimeInterval(Self.browserDelegationSeconds))
+        guard let credential = try? await enclaveClient.delegate(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
+                                                               identityKeyHex: device.identityKeyHex, expiresAt: until) else { return nil }
+        return try? BrowserDelegation.seal(browserKey: browserKey, sessionId: sessionId, credential: credential)
     }
 
     /// Refuses a waiting browser.
@@ -1179,13 +1202,16 @@ public struct PendingWebSession: Decodable, Sendable, Equatable, Identifiable {
     public let sessionId: String
     public let createdAt: Date
     public let expiresAt: Date
+    /// The key the browser's delegated credential is sealed to; nil from an older web app.
+    public let browserKey: String?
     public var id: String { sessionId }
 
-    enum CodingKeys: String, CodingKey { case sessionId = "session_id", createdAt = "created_at", expiresAt = "expires_at" }
+    enum CodingKeys: String, CodingKey { case sessionId = "session_id", createdAt = "created_at", expiresAt = "expires_at", browserKey = "browser_key" }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sessionId = try c.decode(String.self, forKey: .sessionId)
+        browserKey = try c.decodeIfPresent(String.self, forKey: .browserKey)
         createdAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .createdAt)))
         expiresAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .expiresAt)))
     }

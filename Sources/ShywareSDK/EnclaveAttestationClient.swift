@@ -200,6 +200,23 @@ public actor EnclaveAttestationClient {
         return signature.key_attestation_sig
     }
 
+    /// `POST /device-secret/delegate`: a credential under this device's
+    /// verification for a browser it approves, ending at `expiresAt` (at most
+    /// an hour away). Returns the enclave's response fields, to seal to the
+    /// browser (BrowserDelegation).
+    public func delegate(userId: String, deviceId: String, secretHex: String, identityKeyHex: String, expiresAt: String) async throws -> [String: String] {
+        guard let secret = Data(hexString: secretHex) else { throw EnclaveAttestationError.invalidSignatureHex }
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        let message = ["shyware-device-delegate-request-v1", userId, deviceId, expiresAt, timestamp].joined(separator: "\n")
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: secret))
+            .map { String(format: "%02x", $0) }.joined()
+        let out: [String: String] = try await postJSON("/device-secret/delegate", [
+            "user_id": userId, "device_id": deviceId, "identity_key": identityKeyHex,
+            "expires_at": expiresAt, "timestamp": timestamp, "mac": mac,
+        ])
+        return out
+    }
+
     private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
         guard let config = ohttpKeyConfig else { return try await session.data(for: request) }
         guard let gateway = URL(string: baseURL + "/ohttp") else { throw EnclaveAttestationError.invalidURL }
