@@ -960,23 +960,52 @@ public actor VotingClient {
     public func approveWebSession(id: String, code: String, userId: String? = nil, browserKey: String? = nil) async throws -> WebSessionApproval {
         guard let presence = await castPresenceBody() else { throw DevicePresenceRefusal.unassessedNetwork }
         var body: [String: Any] = ["session_id": id, "code": code, "device_presence": presence]
-        if let credential = await delegatedCredential(sessionId: id, userId: userId, browserKey: browserKey) {
-            body["credential"] = credential
-        }
+        let delegated = await delegatedCredential(sessionId: id, userId: userId, browserKey: browserKey)
+        if let delegated { body["credential"] = delegated.sealed }
         let data = try await webSessionRequest("/web-sessions/approve", body: body)
-        return (try? JSONDecoder().decode(WebSessionApproval.self, from: data)) ?? WebSessionApproval(writeOnly: false, approvedUntil: nil, allowedActions: [])
+        var approval = (try? JSONDecoder().decode(WebSessionApproval.self, from: data)) ?? WebSessionApproval(writeOnly: false, approvedUntil: nil, allowedActions: [])
+        if let delegated {
+            sentDelegations[id] = delegated.secretHex
+            approval.credentialSent = true
+        }
+        return approval
     }
 
     /// A browser's borrowed credential lasts as long as the relay's longest approval.
     public static let browserDelegationSeconds: TimeInterval = 60 * 60
 
-    private func delegatedCredential(sessionId: String, userId: String?, browserKey: String?) async -> String? {
+    /// Delegated secrets sent with approvals, kept only until the browser's receipt is checked.
+    private var sentDelegations: [String: String] = [:]
+
+    /// Whether the browser approved as `sessionId` confirms it opened this
+    /// device's verification. Its receipt is an HMAC with the credential's
+    /// secret, which the relay never sees: the relay can withhold it but not
+    /// fake it. Polls until `timeout`; false means it didn't arrive.
+    public func browserConfirmed(sessionId: String, timeout: TimeInterval = 30) async -> Bool {
+        guard let secret = sentDelegations.removeValue(forKey: sessionId),
+              let expected = BrowserDelegation.receipt(secretHex: secret, sessionId: sessionId) else { return false }
+        struct Receipt: Decodable { let receipt: String? }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let data = try? await webSessionRequest("/web-sessions/receipt", body: ["session_id": sessionId]),
+               let got = try? JSONDecoder().decode(Receipt.self, from: data).receipt,
+               Data(got.utf8) == Data(expected.utf8) {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        return false
+    }
+
+    private func delegatedCredential(sessionId: String, userId: String?, browserKey: String?) async -> (sealed: String, secretHex: String)? {
         guard let userId, let browserKey, BrowserDelegation.browserKey(browserKey) != nil,
               let enclaveClient, let device = deviceSecret(for: userId) else { return nil }
         let until = ISO8601DateFormatter().string(from: Date().addingTimeInterval(Self.browserDelegationSeconds))
         guard let credential = try? await enclaveClient.delegate(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
                                                                identityKeyHex: device.identityKeyHex, expiresAt: until) else { return nil }
-        return try? BrowserDelegation.seal(browserKey: browserKey, sessionId: sessionId, credential: credential)
+        guard let secretHex = credential["secret_hex"],
+              let sealed = try? BrowserDelegation.seal(browserKey: browserKey, sessionId: sessionId, credential: credential) else { return nil }
+        return (sealed, secretHex)
     }
 
     /// Refuses a waiting browser.
@@ -1178,6 +1207,8 @@ public struct WebSessionApproval: Decodable, Equatable {
     /// Unix seconds.
     public let approvedUntil: Int64?
     public let allowedActions: [String]
+    /// This device's verification went with the approval (confirm with `browserConfirmed`).
+    public internal(set) var credentialSent = false
 
     public init(writeOnly: Bool, approvedUntil: Int64?, allowedActions: [String]) {
         self.writeOnly = writeOnly
@@ -1202,16 +1233,13 @@ public struct PendingWebSession: Decodable, Sendable, Equatable, Identifiable {
     public let sessionId: String
     public let createdAt: Date
     public let expiresAt: Date
-    /// The key the browser's delegated credential is sealed to; nil from an older web app.
-    public let browserKey: String?
     public var id: String { sessionId }
 
-    enum CodingKeys: String, CodingKey { case sessionId = "session_id", createdAt = "created_at", expiresAt = "expires_at", browserKey = "browser_key" }
+    enum CodingKeys: String, CodingKey { case sessionId = "session_id", createdAt = "created_at", expiresAt = "expires_at" }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sessionId = try c.decode(String.self, forKey: .sessionId)
-        browserKey = try c.decodeIfPresent(String.self, forKey: .browserKey)
         createdAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .createdAt)))
         expiresAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .expiresAt)))
     }

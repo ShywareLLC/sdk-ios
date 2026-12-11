@@ -25,8 +25,12 @@ final class WebSessionTests: XCTestCase {
         XCTAssertNil(BrowserDelegation.browserKey(Data(repeating: 4, count: 65).base64URLEncodedString()))
     }
 
-    func testPendingWebSessionCarriesTheBrowserKey() throws {
-        let json = Data(#"{"session_id":"abc","created_at":1800000000,"expires_at":1800000300,"browser_key":"k"}"#.utf8)
-        XCTAssertEqual(try JSONDecoder().decode(PendingWebSession.self, from: json).browserKey, "k")
+    func testReceiptAndQRMatchTheWebSDK() {
+        XCTAssertEqual(BrowserDelegation.receipt(secretHex: String(repeating: "11", count: 32), sessionId: "sess-1"),
+                       "0c46c427c740e98de90992ea62364caf2855955959ac0c4cd4c0e2edfd149878")
+        let key = "BPwdZNPxhZ_HFR1GQE8cRwQJG3zEpcK9929F6QAvXbBlLLfPmWTBwxlLVL-otPvOahFQlxQiPqKCHnDvfl1ARtg"
+        XCTAssertEqual(BrowserDelegation.parseQR("shyware-approve:v1:AbCdEfGhIjKlMnOpQrStUv.42.\(key)")?.browserKey, key)
+        XCTAssertNil(BrowserDelegation.parseQR("https://example.com"))
+        XCTAssertNil(BrowserDelegation.parseQR("shyware-approve:v1:AbCdEfGhIjKlMnOpQrStUv.42.nope"))
     }
 }
