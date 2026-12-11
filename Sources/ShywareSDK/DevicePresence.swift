@@ -4,7 +4,7 @@ import MapKit
 import Network
 
 /// This device's own answer to "where is it, and is it tunnelling?", sent
-/// inside a recovery request's App Attest–signed body (`device_presence`).
+/// inside a request's App Attest–signed body (`device_presence`).
 ///
 /// The relay knows only the network exit's country (the trusted proxy's
 /// IP-country), which a VPN or any relay hop moves. The device can see what
@@ -20,7 +20,8 @@ import Network
 ///   and GPS-spoofing hardware.
 ///
 /// Only these booleans leave the device: never its coordinates or country.
-/// Used for recovery and receipt readback only, never to refuse a vote.
+/// Sent with recovery, receipt readback and, in location-gated deployments,
+/// with every cast, where it decides the ballot's posture. Never refuses a vote.
 public struct DevicePresenceVerdict: Sendable, Equatable {
     public var vpnActive: Bool
     public var locationKnown: Bool

@@ -699,8 +699,24 @@ public actor VotingClient {
     /// Submits an already-built, signed ballot envelope (from `buildBallot`) to
     /// the real server's `POST /ballots` (ShywareLLC/core api/server/router.go
     /// `submitBallot`), which expects exactly `{"tx": "<json-encoded Tx>"}`.
+    ///
+    /// The body also carries this device's `device_presence` verdict, which
+    /// the app's attestation signs. In a location-gated deployment the relay
+    /// decides the ballot's posture from it: outside the restricted regions,
+    /// recoverable; inside one, tunnelling or unplaced, write-only. Unlike
+    /// recovery, a cast is never refused here for where the device is.
     public func submitBallot(txJson: String) async throws {
-        try await post("/ballots", body: ["tx": txJson])
+        var body: [String: Any] = ["tx": txJson]
+        if let presence = await castPresenceBody() { body["device_presence"] = presence }
+        try await post("/ballots", body: body)
+    }
+
+    /// The presence verdict for a cast, whatever it says; nil when the relay
+    /// has issued no challenge (it then treats the cast as write-only).
+    private func castPresenceBody() async -> [String: Any]? {
+        if presenceChallenge == nil { await fetchOperatorPosture() }
+        guard let challenge = presenceChallenge else { return nil }
+        return await devicePresenceProvider(restrictedRegions, true).body(challenge: challenge)
     }
 
     /// Matches the real server's `POST /polls/{poll_id}/flush`

@@ -262,6 +262,27 @@ final class ShywareSDKTests: XCTestCase {
         return data
     }
 
+    func testCastCarriesThePresenceVerdictEvenInsideARestrictedRegion() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VotingTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); VotingTestURLProtocol.handler = nil }
+        let client = try VotingClient.from(makePresenceManifest(), storageScope: UUID().uuidString, session: session)
+        await client.setDevicePresenceProvider { _, _ in DevicePresenceVerdict(vpnActive: false, locationKnown: true, inRestrictedRegion: true) }
+        var cast: [String: Any]?
+        VotingTestURLProtocol.handler = { request in
+            if request.url?.path == "/posture" { return Self.postureWithChallenge }
+            XCTAssertEqual(request.url?.path, "/ballots")
+            cast = try JSONSerialization.jsonObject(with: Self.requestBody(request)) as? [String: Any]
+            return Data(#"{"queued":true,"write_only":true}"#.utf8)
+        }
+        try await client.submitBallot(txJson: "{}")
+        XCTAssertEqual(cast?["tx"] as? String, "{}")
+        let presence = try XCTUnwrap(cast?["device_presence"] as? [String: Any])
+        XCTAssertEqual(presence["challenge"] as? String, "p1.1.abc")
+        XCTAssertEqual(presence["in_restricted_region"] as? Bool, true)
+    }
+
     func testRecoveryCreatesAndReusesOnlyTheNewDevicePollKey() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [VotingTestURLProtocol.self]
