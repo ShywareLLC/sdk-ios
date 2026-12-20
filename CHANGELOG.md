@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.20
+
+- `TenantEnrollmentClient`: a tenant app's Didit device credential against the shared enclave: `enrollDeviceSecret`, `attestScope` (the enclave's Ed25519 statement over device key, scope and identity_hash) and the Identus+ path (`requestPresentation`, `checkPresentation`, `awaitPresentation`). `TenantEnrollment.deviceProof` is the same HMAC the web SDK sends.
+- `CredentialRecoveryClient`: ask a tenant's server to issue or revoke its membership credential (`requestCredential`, `revokeCredential`), signed by a per-request device key over the enclave's attestation.
+- `DiditDeviceStore`: the device credential in the Keychain (this device only). `ShywareWipe.erase` deletes it.
+- The in-app Identus holder is a separate package, `ShywareLLC/sdk-ios-identus`, so apps that never use Identus never resolve its dependencies.
+
 ## 0.3.12
 
 - Approving a browser: `pendingWebSessions()`, `approveWebSession(id:code:)` and `denyWebSession(id:)` (relay `/web-sessions/*`). A browser signed in to the same account opens a session and shows a two-digit code; the app approves it under the same trust as recovery (App Attest over the body plus the device's presence verdict), and the browser may then change, withdraw or recover votes for about ten minutes. `PendingWebSession` is public.

@@ -11,7 +11,7 @@ import Security
 /// then the app's `after` steps (its auth sign-out, its own stores). Every
 /// step is best-effort: a failure is reported and never stops the rest.
 ///
-/// What the SDK erases: ballot receipts and voter keys (unscoped and for each
+/// What the SDK erases: the Didit device credential (DiditDeviceStore), ballot receipts and voter keys (unscoped and for each
 /// given storage scope, enclave enrollment included), the person secret, the
 /// pending enrollment secret, the shared URL cache and every cookie.
 public enum ShywareWipe {
@@ -60,6 +60,7 @@ public enum ShywareWipe {
             let status = SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: EnrollmentSecretStore.service] as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else { throw EnrollmentSecretError.keychainFailure(status) }
         }
+        await record("didit device") { DiditDeviceStore.delete(appId: appId) }
         await record("url cache") { URLCache.shared.removeAllCachedResponses() }
         await record("cookies") { HTTPCookieStorage.shared.cookies?.forEach { HTTPCookieStorage.shared.deleteCookie($0) } }
 
