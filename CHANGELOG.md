@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.21
+
+- `ShyConfig` decodes manifests that leave out fields the shyconfig schema makes optional: `api.requires_auth` (false), `identity.mode` (""), `identity.kyc_required` (false) and the whole `receipts` block (`ReceiptsConfig()`). bigglom's manifest failed to load before.
+
 ## 0.3.20
 
 - `TenantEnrollmentClient`: a tenant app's Didit device credential against the shared enclave: `enrollDeviceSecret`, `attestScope` (the enclave's Ed25519 statement over device key, scope and identity_hash) and the Identus+ path (`requestPresentation`, `checkPresentation`, `awaitPresentation`). `TenantEnrollment.deviceProof` is the same HMAC the web SDK sends.

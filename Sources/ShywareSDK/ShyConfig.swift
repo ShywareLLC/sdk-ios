@@ -92,7 +92,8 @@ public struct ShyConfig: Codable, Sendable {
         identity        = try c.decode(IdentityConfig.self, forKey: .identity)
         signing         = try c.decode(SigningConfig.self, forKey: .signing)
         anonLayer       = try c.decode(AnonLayerConfig.self, forKey: .anonLayer)
-        receipts        = try c.decode(ReceiptsConfig.self, forKey: .receipts)
+        // Optional in the shyconfig schema; defaults as ReceiptsConfig().
+        receipts        = try c.decodeIfPresent(ReceiptsConfig.self, forKey: .receipts) ?? ReceiptsConfig()
         deployment      = try c.decode(DeploymentConfig.self, forKey: .deployment)
         wire            = try? c.decodeIfPresent(WireConfig.self,        forKey: .wire)
         custody         = try? c.decodeIfPresent(CustodyConfig.self,     forKey: .custody)
@@ -159,6 +160,14 @@ public struct APIConfig: Codable, Sendable {
         self.baseURL = baseURL; self.submitBaseURL = submitBaseURL
         self.requiresAuth = requiresAuth; self.authScheme = authScheme
     }
+    /// Only base_url is required by the shyconfig schema; requires_auth defaults to false.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        baseURL = try c.decode(String.self, forKey: .baseURL)
+        submitBaseURL = try c.decodeIfPresent(String.self, forKey: .submitBaseURL)
+        requiresAuth = try c.decodeIfPresent(Bool.self, forKey: .requiresAuth) ?? false
+        authScheme = try c.decodeIfPresent(String.self, forKey: .authScheme)
+    }
 }
 
 public struct IdentityConfig: Codable, Sendable {
@@ -201,6 +210,20 @@ public struct IdentityConfig: Codable, Sendable {
         self.attestationServiceBaseURL = attestationServiceBaseURL
         self.attestationServiceTLSPinSHA256Base64 = attestationServiceTLSPinSHA256Base64
         self.attestationServiceOHTTPKeyConfigHex = attestationServiceOHTTPKeyConfigHex
+    }
+    /// Only provider is required by the shyconfig schema; mode defaults to "" and kyc_required to false.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decode(String.self, forKey: .provider)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? ""
+        issuerDid = try c.decodeIfPresent(String.self, forKey: .issuerDid)
+        workflowId = try c.decodeIfPresent(String.self, forKey: .workflowId)
+        recommendedIdv = try c.decodeIfPresent(String.self, forKey: .recommendedIdv)
+        kycRequired = try c.decodeIfPresent(Bool.self, forKey: .kycRequired) ?? false
+        byoidPolicy = try c.decodeIfPresent(String.self, forKey: .byoidPolicy)
+        attestationServiceBaseURL = try c.decodeIfPresent(String.self, forKey: .attestationServiceBaseURL)
+        attestationServiceTLSPinSHA256Base64 = try c.decodeIfPresent(String.self, forKey: .attestationServiceTLSPinSHA256Base64)
+        attestationServiceOHTTPKeyConfigHex = try c.decodeIfPresent(String.self, forKey: .attestationServiceOHTTPKeyConfigHex)
     }
 }
 
