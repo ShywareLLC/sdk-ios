@@ -291,3 +291,13 @@ per-domain evidence artifacts, and the EDPB DPIA template output.
 Call `startVoteRecovery(pollId:enrollmentSessionId:)` to create a fresh biometric session using a public key generated locally on this device. After the provider redirects back, call `setVoteRecoverySession(pollId:sessionId:)` and retry the reconciled operation. The authority verifies the real biometric result; a redirect is not authorization. The original device key is neither needed nor replaced. Recovery session references remain in memory and clear with the session. The server gates lookup on current assessed location, request-bound App Attest and dual authority approval.
 
 The fixed-size cover responses carry the relay’s current location-policy assessment. The SDK applies it before retaining a new receipt; unknown or restricted network exits force write-only behavior. This is an IP-country assessment, not proof of physical location.
+
+## Organizations and proposals (0.3.22)
+
+`TenantBallot` and `OrgClient` are the device side of a tenant's polls on a shared ledger (the web
+SDK's `orgRoles`, `tenantGovernance` and `twoListRoutes` core `voting`): fetch a grant, enroll the
+poll's key with `awaitPresentation(…, grant:)` (the weight comes back in `ScopeAttestation.weight`),
+then `TenantBallot.cast` / `change` and `OrgClient.submitBallot`. Keep the poll's key in
+`KeychainVoterKeyStore`. After an erase, `TenantBallot.recoverAndChange` changes the earlier ballot:
+the enclave signs the identity half (`authorizeRecovery`), the tenant's RA the other.
+

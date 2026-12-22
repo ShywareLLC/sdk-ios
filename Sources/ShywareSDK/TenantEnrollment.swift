@@ -39,8 +39,10 @@ public struct DiditDevice: Codable, Sendable, Equatable {
 public struct ScopeAttestation: Sendable, Equatable {
     public let identityHash: String
     public let signatureHex: String
-    /// The scope the signature covers (the poll id for voting; the full scope otherwise).
+    /// The scope the signature covers (the full "tenant/core/id").
     public let signedScope: String?
+    /// On a weighted poll, the weight the enrollment binds (from the tenant's grant).
+    public var weight: Int? = nil
     /// Base64, as the chain takes it.
     public var signatureBase64: String { (Data(hexString: signatureHex) ?? Data()).base64EncodedString() }
 }
@@ -126,8 +128,11 @@ public actor TenantEnrollmentClient {
     }
 
     /// Checks once whether the holder's presentation was verified: nil while pending.
-    public func checkPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String) async throws -> ScopeAttestation? {
-        var body = try TenantEnrollment.deviceProof(device: device, devicePubHex: devicePubHex, scope: scope)
+    /// `grant`: the tenant authority's grant for this poll (OrgClient.fetchGrant), on tenants that publish authority keys.
+    public func checkPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String,
+                                  grant: [String: Any]? = nil) async throws -> ScopeAttestation? {
+        var body: [String: Any] = try TenantEnrollment.deviceProof(device: device, devicePubHex: devicePubHex, scope: scope)
+        if let grant { body["grant"] = grant }
         body["ledger"] = ledger
         body["scope"] = scope
         body["voter_pub_key"] = devicePubHex
@@ -140,11 +145,11 @@ public actor TenantEnrollmentClient {
 
     /// Polls checkPresentation until the holder answers (default every 2 s, up to 60 s).
     public func awaitPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String,
-                                  interval: Duration = .seconds(2), timeout: Duration = .seconds(60)) async throws -> ScopeAttestation {
+                                  interval: Duration = .seconds(2), timeout: Duration = .seconds(60), grant: [String: Any]? = nil) async throws -> ScopeAttestation {
         let deadline = ContinuousClock.now + timeout
         while true {
             try Task.checkCancellation()
-            if let out = try await checkPresentation(ledger: ledger, scope: scope, device: device, devicePubHex: devicePubHex, presentationId: presentationId) { return out }
+            if let out = try await checkPresentation(ledger: ledger, scope: scope, device: device, devicePubHex: devicePubHex, presentationId: presentationId, grant: grant) { return out }
             if ContinuousClock.now + interval > deadline { throw EnrollmentRefusal(status: 0, code: "timeout", message: "The credential wasn't presented in time.") }
             try await Task.sleep(for: interval)
         }
@@ -155,7 +160,7 @@ public actor TenantEnrollmentClient {
     private func attestation(from out: [String: Any]) throws -> ScopeAttestation {
         guard let ih = out["identity_hash"] as? String, let sig = out["idv_attestation_sig"] as? String, Data(hexString: sig) != nil
         else { throw EnrollmentRefusal(status: 200, code: nil, message: "unexpected attestation response") }
-        return ScopeAttestation(identityHash: ih, signatureHex: sig, signedScope: out["signed_scope"] as? String)
+        return ScopeAttestation(identityHash: ih, signatureHex: sig, signedScope: out["signed_scope"] as? String, weight: out["weight"] as? Int)
     }
 
     private func post(_ path: String, _ body: [String: String]) async throws -> [String: Any] {
@@ -164,7 +169,20 @@ public actor TenantEnrollmentClient {
         return out
     }
 
-    private func postRaw(_ path: String, _ body: [String: String]) async throws -> (Int, [String: Any]) {
+    /// The enclave's identity half of a recovery update after an erase
+    /// (/recovery/tenant/authorize), proven with the Didit device credential for
+    /// the new key. Returns {payload, identity_signature}.
+    public func authorizeRecovery(ledger: String, tenant: String, device: DiditDevice, data: [String: Any]) async throws -> [String: Any] {
+        guard let pollId = data["scoping_id"] as? String, let pub = data["voter_pub_key"] as? String else { throw EnrollmentRefusal(status: 0, code: nil, message: "invalid recovery data") }
+        let scope = try TenantBallot.scope(tenant: tenant, pollId: pollId)
+        var body: [String: Any] = try TenantEnrollment.deviceProof(device: device, devicePubHex: pub, scope: scope)
+        body["ledger"] = ledger; body["scope"] = scope; body["voter_pub_key"] = pub; body["data"] = data
+        let (status, out) = try await postRaw("/recovery/tenant/authorize", body)
+        guard (200..<300).contains(status) else { throw refusal(status, out) }
+        return out
+    }
+
+    private func postRaw(_ path: String, _ body: [String: Any]) async throws -> (Int, [String: Any]) {
         guard let url = URL(string: gateBase + path) else { throw EnclaveAttestationError.invalidURL }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
