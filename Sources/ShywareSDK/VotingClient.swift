@@ -999,13 +999,31 @@ public actor VotingClient {
     }
 
     private func delegatedCredential(sessionId: String, userId: String?, browserKey: String?) async -> (sealed: String, secretHex: String)? {
-        guard let userId, let browserKey, BrowserDelegation.browserKey(browserKey) != nil,
-              let enclaveClient, let device = deviceSecret(for: userId) else { return nil }
+        guard let userId, let browserKey, let enclaveClient else { return nil }
+        // v2: the QR code carried the X-Wing key's commitment; the key comes
+        // from the relay and is used only if it matches.
+        var xwingKey: String?
+        if browserKey.count == 43 {
+            guard #available(iOS 26.0, macOS 26.0, *),
+                  let pending = try? await pendingWebSessions(),
+                  let key = pending.first(where: { $0.sessionId == sessionId })?.browserKeyXWing,
+                  BrowserDelegation.browserKeyMatches(key, commitment: browserKey) else { return nil }
+            xwingKey = key
+        } else if BrowserDelegation.browserKey(browserKey) == nil {
+            return nil
+        }
+        guard let device = deviceSecret(for: userId) else { return nil }
         let until = ISO8601DateFormatter().string(from: Date().addingTimeInterval(Self.browserDelegationSeconds))
         guard let credential = try? await enclaveClient.delegate(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
                                                                identityKeyHex: device.identityKeyHex, expiresAt: until) else { return nil }
-        guard let secretHex = credential["secret_hex"],
-              let sealed = try? BrowserDelegation.seal(browserKey: browserKey, sessionId: sessionId, credential: credential) else { return nil }
+        guard let secretHex = credential["secret_hex"] else { return nil }
+        let sealed: String?
+        if let xwingKey, #available(iOS 26.0, macOS 26.0, *) {
+            sealed = try? BrowserDelegation.sealV2(browserKeyXWing: xwingKey, sessionId: sessionId, credential: credential)
+        } else {
+            sealed = try? BrowserDelegation.seal(browserKey: browserKey, sessionId: sessionId, credential: credential)
+        }
+        guard let sealed else { return nil }
         return (sealed, secretHex)
     }
 
@@ -1234,15 +1252,18 @@ public struct PendingWebSession: Decodable, Sendable, Equatable, Identifiable {
     public let sessionId: String
     public let createdAt: Date
     public let expiresAt: Date
+    /// A v2 browser's X-Wing key, as the relay carries it; trusted only against the QR code's commitment.
+    public let browserKeyXWing: String?
     public var id: String { sessionId }
 
-    enum CodingKeys: String, CodingKey { case sessionId = "session_id", createdAt = "created_at", expiresAt = "expires_at" }
+    enum CodingKeys: String, CodingKey { case sessionId = "session_id", createdAt = "created_at", expiresAt = "expires_at", browserKeyXWing = "browser_key_xwing" }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sessionId = try c.decode(String.self, forKey: .sessionId)
         createdAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .createdAt)))
         expiresAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .expiresAt)))
+        browserKeyXWing = try c.decodeIfPresent(String.self, forKey: .browserKeyXWing)
     }
 }
 

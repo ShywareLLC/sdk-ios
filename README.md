@@ -314,3 +314,14 @@ quantum computer as long as either ML-KEM-768 or X25519 holds. When the list is
 absent, the singular `attestation_service_ohttp_key_config_hex` is used as
 before. `ObliviousHTTP.preferredConfig(_:)` makes the same choice for other
 gateways.
+
+## Post-quantum browser approval (0.3.24)
+
+A browser can now show a v2 approval code, `shyware-approve:v2:<session>.<code>.<commitment>`.
+The commitment is the SHA-256 of the browser's X-Wing key; the key itself comes
+through the relay (`PendingWebSession.browserKeyXWing`) and is used only if it
+matches what the phone scanned. `BrowserDelegation.parseQR` reads both versions,
+and `VotingClient.approveWebSession(browserKey:)` takes either: given a
+commitment it fetches the key, checks it, and seals the credential with HPKE
+X-Wing / AES-256-GCM (`BrowserDelegation.sealV2`, iOS 26 and later). On older
+iOS the approval still goes through, and the browser verifies on its own.
