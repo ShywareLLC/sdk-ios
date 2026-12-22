@@ -189,6 +189,9 @@ public struct IdentityConfig: Codable, Sendable {
     /// posted to the service's /ohttp, so a TLS-terminating edge proxy
     /// relays ciphertext only.
     public let attestationServiceOHTTPKeyConfigHex: String?
+    /// The service's key configurations in preference order (hex); when set,
+    /// clients seal to the first they support (X-Wing first, post-quantum).
+    public let attestationServiceOHTTPKeyConfigsHex: [String]?
     enum CodingKeys: String, CodingKey {
         case provider, mode
         case issuerDid = "issuer_did"
@@ -199,17 +202,19 @@ public struct IdentityConfig: Codable, Sendable {
         case attestationServiceBaseURL = "attestation_service_base_url"
         case attestationServiceTLSPinSHA256Base64 = "attestation_service_tls_pin_sha256_base64"
         case attestationServiceOHTTPKeyConfigHex = "attestation_service_ohttp_key_config_hex"
+        case attestationServiceOHTTPKeyConfigsHex = "attestation_service_ohttp_key_configs_hex"
     }
     public init(provider: String, mode: String, issuerDid: String? = nil, workflowId: String? = nil,
                 recommendedIdv: String? = nil, kycRequired: Bool = false, byoidPolicy: String? = nil,
                 attestationServiceBaseURL: String? = nil, attestationServiceTLSPinSHA256Base64: String? = nil,
-                attestationServiceOHTTPKeyConfigHex: String? = nil) {
+                attestationServiceOHTTPKeyConfigHex: String? = nil, attestationServiceOHTTPKeyConfigsHex: [String]? = nil) {
         self.provider = provider; self.mode = mode; self.issuerDid = issuerDid
         self.workflowId = workflowId; self.recommendedIdv = recommendedIdv
         self.kycRequired = kycRequired; self.byoidPolicy = byoidPolicy
         self.attestationServiceBaseURL = attestationServiceBaseURL
         self.attestationServiceTLSPinSHA256Base64 = attestationServiceTLSPinSHA256Base64
         self.attestationServiceOHTTPKeyConfigHex = attestationServiceOHTTPKeyConfigHex
+        self.attestationServiceOHTTPKeyConfigsHex = attestationServiceOHTTPKeyConfigsHex
     }
     /// Only provider is required by the shyconfig schema; mode defaults to "" and kyc_required to false.
     public init(from decoder: Decoder) throws {
@@ -224,6 +229,7 @@ public struct IdentityConfig: Codable, Sendable {
         attestationServiceBaseURL = try c.decodeIfPresent(String.self, forKey: .attestationServiceBaseURL)
         attestationServiceTLSPinSHA256Base64 = try c.decodeIfPresent(String.self, forKey: .attestationServiceTLSPinSHA256Base64)
         attestationServiceOHTTPKeyConfigHex = try c.decodeIfPresent(String.self, forKey: .attestationServiceOHTTPKeyConfigHex)
+        attestationServiceOHTTPKeyConfigsHex = try c.decodeIfPresent([String].self, forKey: .attestationServiceOHTTPKeyConfigsHex)
     }
 }
 

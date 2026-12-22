@@ -173,7 +173,8 @@ public actor VotingClient {
                 baseURL: baseURL,
                 pinnedHost: pinnedHost,
                 pinnedSPKISHA256Base64: manifest.identity.attestationServiceTLSPinSHA256Base64,
-                ohttpKeyConfigHex: manifest.identity.attestationServiceOHTTPKeyConfigHex
+                ohttpKeyConfigHex: manifest.identity.attestationServiceOHTTPKeyConfigHex,
+                ohttpKeyConfigsHex: manifest.identity.attestationServiceOHTTPKeyConfigsHex
             )
         } else {
             self.enclaveClient = nil

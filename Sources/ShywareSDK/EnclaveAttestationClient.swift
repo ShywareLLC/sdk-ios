@@ -100,10 +100,19 @@ public actor EnclaveAttestationClient {
     ///   - ohttpKeyConfigHex: the service's Oblivious HTTP key configuration
     ///     (`identity.attestation_service_ohttp_key_config_hex`). When set,
     ///     requests are sealed to it, with no plain fallback.
-    public init(baseURL: String, pinnedHost: String? = nil, pinnedSPKISHA256Base64: String? = nil, ohttpKeyConfigHex: String? = nil) {
+    ///   - ohttpKeyConfigsHex: the service's key configurations in preference
+    ///     order (`identity.attestation_service_ohttp_key_configs_hex`). When
+    ///     set, requests are sealed to the first this device supports (X-Wing,
+    ///     post-quantum, from iOS 26), and `ohttpKeyConfigHex` is ignored.
+    public init(baseURL: String, pinnedHost: String? = nil, pinnedSPKISHA256Base64: String? = nil, ohttpKeyConfigHex: String? = nil,
+                ohttpKeyConfigsHex: [String]? = nil) {
         self.baseURL = baseURL
         // A malformed pin fails every call (badKeyConfig) rather than going out plain.
-        self.ohttpKeyConfig = ohttpKeyConfigHex.map { Data(hexString: $0) ?? Data() }
+        if let list = ohttpKeyConfigsHex, !list.isEmpty {
+            self.ohttpKeyConfig = ObliviousHTTP.preferredConfig(list.compactMap { Data(hexString: $0) }) ?? Data()
+        } else {
+            self.ohttpKeyConfig = ohttpKeyConfigHex.map { Data(hexString: $0) ?? Data() }
+        }
         let config = URLSessionConfiguration.ephemeral
         let delegate: URLSessionDelegate? = pinnedHost.map { host in
             EnclaveCertificatePinningDelegate(pinnedHost: host, pinnedSPKISHA256Base64: pinnedSPKISHA256Base64 ?? "")

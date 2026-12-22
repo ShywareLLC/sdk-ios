@@ -13,7 +13,14 @@
 //  deployment's shyconfig pins the attestation service's key configuration
 //  (`identity.attestation_service_ohttp_key_config_hex`).
 //
-//  Suite: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM.
+//  Suites, by the KEM a key configuration names:
+//    X-Wing (MLKEM768-X25519, 0x647a), HKDF-SHA256, AES-256-GCM: post-quantum,
+//      so a recording of today's traffic stays sealed against a future
+//      quantum computer. iOS 26 / macOS 26 and later.
+//    DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM: classical, every OS.
+//  `preferredConfig` picks the first configuration of a preference-ordered
+//  list (shyconfig `identity.attestation_service_ohttp_key_configs_hex`) that
+//  this device can use.
 //
 
 import Foundation
@@ -24,35 +31,82 @@ public enum ObliviousHTTP {
 
     private static let requestLabel = Data("message/bhttp request".utf8)
     private static let responseLabel = Data("message/bhttp response".utf8)
-    private static let suite = HPKE.Ciphersuite(kem: .Curve25519_HKDF_SHA256, kdf: .HKDF_SHA256, aead: .AES_GCM_128)
-    private static let nk = 16, nn = 12
+    private static let nn = 12
+    static let kemX25519: UInt16 = 0x0020, kemXWing: UInt16 = 0x647a
+    static let aeadAES128GCM: UInt16 = 0x0001, aeadAES256GCM: UInt16 = 0x0002
+
+    /// A key configuration this code can read (RFC 9458 §3).
+    struct KeyConfig {
+        let keyId: UInt8
+        let kem: UInt16
+        let aead: UInt16
+        let publicKey: Data
+        /// The AEAD key length, which also sizes the exported response secret.
+        var nk: Int { aead == ObliviousHTTP.aeadAES256GCM ? 32 : 16 }
+        var header: Data { Data([keyId, UInt8(kem >> 8), UInt8(kem & 0xff), 0x00, 0x01, UInt8(aead >> 8), UInt8(aead & 0xff)]) }
+    }
+
+    /// Reads `config`; nil if this device cannot seal to it.
+    static func keyConfig(_ config: Data) -> KeyConfig? {
+        let bytes = [UInt8](config)
+        guard bytes.count >= 3 else { return nil }
+        let kem = UInt16(bytes[1]) << 8 | UInt16(bytes[2])
+        let publicKeyLength: Int, aead: UInt16
+        switch kem {
+        case kemX25519: publicKeyLength = 32; aead = aeadAES128GCM
+        case kemXWing:
+            guard #available(iOS 26.0, macOS 26.0, *) else { return nil }
+            publicKeyLength = 1216; aead = aeadAES256GCM
+        default: return nil
+        }
+        let listAt = 3 + publicKeyLength
+        guard bytes.count >= listAt + 2 else { return nil }
+        let listLength = Int(bytes[listAt]) << 8 | Int(bytes[listAt + 1])
+        guard listLength % 4 == 0, bytes.count == listAt + 2 + listLength else { return nil }
+        let pairs = stride(from: listAt + 2, to: bytes.count, by: 4).map {
+            (UInt16(bytes[$0]) << 8 | UInt16(bytes[$0 + 1]), UInt16(bytes[$0 + 2]) << 8 | UInt16(bytes[$0 + 3]))
+        }
+        guard pairs.contains(where: { $0 == (0x0001, aead) }) else { return nil }
+        return KeyConfig(keyId: bytes[0], kem: kem, aead: aead, publicKey: Data(bytes[3..<listAt]))
+    }
+
+    /// The first of `configs` (most preferred first) this device can seal to.
+    public static func preferredConfig(_ configs: [Data]) -> Data? {
+        configs.first { keyConfig($0) != nil }
+    }
 
     /// A sealed request, and how to open its response.
     public struct Sealed: Sendable {
         public let body: Data
         let enc: Data
         let secret: SymmetricKey
+        let nk: Int
 
         public func open(_ response: Data) throws -> Data {
-            try ObliviousHTTP.openResponse(response, enc: enc, secret: secret)
+            try ObliviousHTTP.openResponse(response, enc: enc, secret: secret, nk: nk)
         }
     }
 
     /// Seals a Binary HTTP request to a key configuration (RFC 9458 §3):
-    /// key ID, KEM 0x0020, 32-byte X25519 public key, then the KDF/AEAD list.
+    /// key ID, KEM, public key, then the KDF/AEAD list.
     public static func seal(_ request: Data, config: Data) throws -> Sealed {
-        guard config.count >= 41, config[config.startIndex + 1] == 0x00, config[config.startIndex + 2] == 0x20 else { throw Failure.badKeyConfig }
-        let keyId = config[config.startIndex]
-        let publicKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: config.subdata(in: config.startIndex + 3 ..< config.startIndex + 35))
-        let header = Data([keyId, 0x00, 0x20, 0x00, 0x01, 0x00, 0x01])
-        var sender = try HPKE.Sender(recipientKey: publicKey, ciphersuite: suite, info: requestLabel + Data([0]) + header)
+        guard let key = keyConfig(config) else { throw Failure.badKeyConfig }
+        let info = requestLabel + Data([0]) + key.header
+        var sender: HPKE.Sender
+        if key.kem == kemXWing, #available(iOS 26.0, macOS 26.0, *) {
+            let publicKey = try XWingMLKEM768X25519.PublicKey(key.publicKey, kem: .XWingMLKEM768X25519)
+            sender = try HPKE.Sender(recipientKey: publicKey, ciphersuite: .XWingMLKEM768X25519_SHA256_AES_GCM_256, info: info)
+        } else {
+            let publicKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: key.publicKey)
+            sender = try HPKE.Sender(recipientKey: publicKey, ciphersuite: .init(kem: .Curve25519_HKDF_SHA256, kdf: .HKDF_SHA256, aead: .AES_GCM_128), info: info)
+        }
         let ciphertext = try sender.seal(request)
-        let secret = try sender.exportSecret(context: responseLabel, outputByteCount: nk)
-        return Sealed(body: header + sender.encapsulatedKey + ciphertext, enc: sender.encapsulatedKey, secret: secret)
+        let secret = try sender.exportSecret(context: responseLabel, outputByteCount: key.nk)
+        return Sealed(body: key.header + sender.encapsulatedKey + ciphertext, enc: sender.encapsulatedKey, secret: secret, nk: key.nk)
     }
 
     /// RFC 9458 §4.4: key and nonce from the exported secret, `enc`, and the response nonce.
-    static func openResponse(_ response: Data, enc: Data, secret: SymmetricKey) throws -> Data {
+    static func openResponse(_ response: Data, enc: Data, secret: SymmetricKey, nk: Int = 16) throws -> Data {
         let nonceLength = max(nn, nk)
         guard response.count >= nonceLength + 16 else { throw Failure.malformedResponse }
         let responseNonce = response.prefix(nonceLength)

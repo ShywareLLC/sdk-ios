@@ -301,3 +301,16 @@ then `TenantBallot.cast` / `change` and `OrgClient.submitBallot`. Keep the poll'
 `KeychainVoterKeyStore`. After an erase, `TenantBallot.recoverAndChange` changes the earlier ballot:
 the enclave signs the identity half (`authorizeRecovery`), the tenant's RA the other.
 
+
+## Post-quantum Oblivious HTTP (0.3.23)
+
+`identity.attestation_service_ohttp_key_configs_hex` lists the attestation
+service's key configurations, most preferred first, as its `GET /ohttp-keys`
+serves them. `EnclaveAttestationClient` (and `VotingClient`, which builds one)
+seals to the first this device supports: X-Wing (MLKEM768-X25519, KEM
+`0x647a`) with AES-256-GCM on iOS 26 / macOS 26 and later, else DHKEM(X25519)
+with AES-128-GCM. A recording of X-Wing traffic stays sealed against a future
+quantum computer as long as either ML-KEM-768 or X25519 holds. When the list is
+absent, the singular `attestation_service_ohttp_key_config_hex` is used as
+before. `ObliviousHTTP.preferredConfig(_:)` makes the same choice for other
+gateways.
