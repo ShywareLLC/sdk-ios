@@ -423,7 +423,13 @@ public actor VotingClient {
     /// device's enrolled secret -- never a Didit session id. `diditSessionId`
     /// is used only to enroll the device first if it hasn't been. nil when no
     /// account is attesting (the ballot then carries no IDV attestation).
-    private func attestBallotKey(pollId: String, voterPubKeyHex: String, diditSessionId: String?) async throws -> (signature: Data, identityHash: String)? {
+    ///
+    /// With `voterKey` and `signed` (the device message), the key goes to the
+    /// enclave hybrid (iOS 26+: CryptoKit ML-DSA-65), and `pqFields` holds what
+    /// the ballot then carries: voter_pub_key_pq, voter_sig_pq over `signed`,
+    /// and the enclave's idv_attestation_sig_pq. Empty otherwise.
+    private func attestBallotKey(pollId: String, voterPubKeyHex: String, diditSessionId: String?,
+                                 voterKey: Curve25519.Signing.PrivateKey? = nil, signed: Data? = nil) async throws -> (signature: Data, identityHash: String, pqFields: [String: Any])? {
         guard let userId = attestingUserId else { return nil }
         guard let enclaveClient else {
             throw ShywareError.invalidManifest("identity.attestation_service_base_url is not configured")
@@ -434,8 +440,15 @@ public actor VotingClient {
         guard let device = deviceSecret(for: userId) else {
             throw ShywareError.invalidInput("This device isn't enrolled; verify your identity on it first")
         }
-        return try await enclaveClient.attest(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
-                                              identityKeyHex: device.identityKeyHex, voterPubKeyHex: voterPubKeyHex, pollId: pollId)
+        let pq = voterKey.flatMap { signed == nil ? nil : VoterPqKey(ed25519Seed: $0.rawRepresentation) }
+        let a = try await enclaveClient.attestKey(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
+                                                  identityKeyHex: device.identityKeyHex, voterPubKeyHex: voterPubKeyHex, pollId: pollId,
+                                                  voterPubKeyPqHex: pq?.publicKeyHex)
+        var pqFields: [String: Any] = [:]
+        if let pq, let signed, let bound = a.signaturePq {
+            pqFields = ["voter_pub_key_pq": pq.publicKeyHex, "voter_sig_pq": try pq.signature(for: signed).base64EncodedString(), "idv_attestation_sig_pq": bound]
+        }
+        return (a.signature, a.identityHash, pqFields)
     }
 
     /// The bytes the device signs; must match the reconciling authority's
@@ -656,10 +669,12 @@ public actor VotingClient {
         // the enclave, not this device, is the party attesting the keypair.
         _ = input
         // No didit_session_id on the ballot: it would be public on the ledger.
-        if let attestation = try await attestBallotKey(pollId: pollId, voterPubKeyHex: voterPubKeyHex, diditSessionId: diditSessionId) {
+        if let attestation = try await attestBallotKey(pollId: pollId, voterPubKeyHex: voterPubKeyHex, diditSessionId: diditSessionId,
+                                                       voterKey: voterKey, signed: deviceMessage) {
             data["idv_attestation_sig"] = attestation.signature.base64EncodedString()
             data["identity_hash"] = attestation.identityHash
             identityHash = attestation.identityHash
+            data.merge(attestation.pqFields) { _, new in new }
         }
 
         let envelope: [String: Any] = ["type": 2, "signature": "AQ==", "data": data]
@@ -725,10 +740,12 @@ public actor VotingClient {
         // enclave's replay guard is idempotent for the same (session_id,
         // poll_id, voter_pub_key) triple, so reusing the cast-time session
         // id here (when still on hand) works with no enclave changes.
-        if let attestation = try await attestBallotKey(pollId: pollId, voterPubKeyHex: voterPubKeyHex, diditSessionId: diditSessionId) {
+        if let attestation = try await attestBallotKey(pollId: pollId, voterPubKeyHex: voterPubKeyHex, diditSessionId: diditSessionId,
+                                                       voterKey: voterKey, signed: deviceMessage) {
             data["idv_attestation_sig"] = attestation.signature.base64EncodedString()
             data["identity_hash"] = attestation.identityHash
             identityHash = attestation.identityHash
+            data.merge(attestation.pqFields) { _, new in new }
         }
 
         let envelope: [String: Any] = ["type": 6, "signature": "AQ==", "data": data]
@@ -886,7 +903,8 @@ public actor VotingClient {
         let deviceMessage = BallotSigMessage.update(nonce: nonce, pollId: pollId, choices: newChoices)
         let voterSig = try voterKey.signature(for: deviceMessage)
 
-        guard let attestation = try await attestBallotKey(pollId: pollId, voterPubKeyHex: voterPubKeyHex, diditSessionId: diditSessionId) else {
+        guard let attestation = try await attestBallotKey(pollId: pollId, voterPubKeyHex: voterPubKeyHex, diditSessionId: diditSessionId,
+                                                          voterKey: voterKey, signed: deviceMessage) else {
             throw ShywareError.invalidInput("Reconciled recovery needs an attesting account")
         }
 
@@ -913,6 +931,7 @@ public actor VotingClient {
             "idv_attestation_sig": attestation.signature.base64EncodedString(),
             "device_presence": presence,
         ]
+        body.merge(attestation.pqFields) { _, new in new }
 
         // The relay forwards the enrollment session to the enclave only for
         // face-scan recovery; it never reaches the ledger. Not sent otherwise.

@@ -415,6 +415,60 @@ final class ShywareSDKTests: XCTestCase {
         XCTAssertNil(none)
     }
 
+    // Hybrid voter keys: the same ML-DSA-65 key as web and Android from the
+    // same Ed25519 seed, and a cast carries both halves.
+    func testHybridVoterKeyMatchesTheOtherPlatformsAndSignsTheCast() async throws {
+        guard #available(iOS 26.0, macOS 26.0, *) else { throw XCTSkip("CryptoKit ML-DSA needs iOS 26 / macOS 26") }
+        let vector = try XCTUnwrap(VoterPqKey(ed25519Seed: Data(repeating: 7, count: 32)))
+        XCTAssertEqual(SHA256.hash(data: try XCTUnwrap(Data(hexString: vector.publicKeyHex))).map { String(format: "%02x", $0) }.joined(),
+                       "78c93c66e7c7ffeaf2febc6d31ea808e477f2470e4ecaf79d97803a6c23ac76d", "the web and Android vector")
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VotingTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        EnclaveAttestationClient.testProtocolClasses = [VotingTestURLProtocol.self]
+        defer { session.invalidateAndCancel(); VotingTestURLProtocol.handler = nil; EnclaveAttestationClient.testProtocolClasses = nil }
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(makeManifest(signingRequired: false, signingBackend: "none"))) as! [String: Any]
+        var identity = json["identity"] as! [String: Any]
+        identity["attestation_service_base_url"] = "https://enclave.test"
+        json["identity"] = identity
+        let manifest = try JSONDecoder().decode(ShyConfig.self, from: JSONSerialization.data(withJSONObject: json))
+        let scope = UUID().uuidString
+        let store = KeychainVoterKeyStore(appId: manifest.app.id, storageScope: scope)
+        defer { store.deleteAll() }
+        try store.saveData(JSONSerialization.data(withJSONObject: ["device_id": "d1", "secret_hex": String(repeating: "00", count: 32), "identity_key_hex": String(repeating: "11", count: 32)]), account: "device-secret:u1")
+        let client = try VotingClient.from(manifest, storageScope: scope, session: session)
+        await client.setAttestingUser("u1")
+        var attest: [String: Any]?
+        VotingTestURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/attest":
+                attest = try JSONSerialization.jsonObject(with: Self.requestBody(request)) as? [String: Any]
+                return try JSONSerialization.data(withJSONObject: ["idv_attestation_sig": String(repeating: "aa", count: 64), "identity_hash": String(repeating: "e", count: 64),
+                                                                   "voter_pub_key": attest?["voter_pub_key"] ?? "", "poll_id": "p1", "session_id": "", "idv_attestation_sig_pq": "UFE="])
+            case "/health":
+                return Data("{\"result\":{\"sync_info\":{\"latest_block_hash\":\"\(String(repeating: "11", count: 32))\",\"latest_block_height\":\"1\"}}}".utf8)
+            default:
+                return Data("{}".utf8)
+            }
+        }
+        let ballot = try await client.buildBallot(pollId: "p1", choice: "yes", input: .didit(personId: "alice"))
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ballot.txJson.utf8)) as? [String: Any])
+        let data = try XCTUnwrap(envelope["data"] as? [String: Any])
+        let pqPub = try XCTUnwrap(data["voter_pub_key_pq"] as? String)
+        XCTAssertEqual(pqPub.count, 3904)
+        XCTAssertEqual(attest?["voter_pub_key_pq"] as? String, pqPub)
+        XCTAssertEqual(data["idv_attestation_sig_pq"] as? String, "UFE=")
+        let key = try MLDSA65.PublicKey(rawRepresentation: try XCTUnwrap(Data(hexString: pqPub)))
+        let signed = BallotSigMessage.cast(nonce: try XCTUnwrap(data["submission_nonce"] as? String), pollId: "p1", choices: ["yes"])
+        XCTAssertTrue(key.isValidSignature(try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(data["voter_sig_pq"] as? String))), for: signed))
+        let pqHash = SHA256.hash(data: try XCTUnwrap(Data(hexString: pqPub))).map { String(format: "%02x", $0) }.joined()
+        let message = ["shyware-ballot-key-request-v1", "u1", "d1", try XCTUnwrap(data["voter_pub_key"] as? String), "p1",
+                       try XCTUnwrap(attest?["timestamp"] as? String), "pq:" + pqHash].joined(separator: "\n")
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: Data(repeating: 0, count: 32))).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(attest?["mac"] as? String, mac, "the MAC covers the ML-DSA-65 key")
+    }
+
     func testReadCacheNeverKeepsKeysUnderAWriteOnlyPosture() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [VotingTestURLProtocol.self]

@@ -36,8 +36,11 @@ public struct EnclaveAttestationResponse: Decodable, Sendable {
     public let voterPubKey: String
     public let pollId: String
     public let sessionId: String
+    /// The enclave's ML-DSA-65 binding of a hybrid key (base64), when one was sent.
+    public let idvAttestationSigPq: String?
 
     enum CodingKeys: String, CodingKey {
+        case idvAttestationSigPq = "idv_attestation_sig_pq"
         case idvAttestationSigHex = "idv_attestation_sig"
         case identityHash = "identity_hash"
         case voterPubKey = "voter_pub_key"
@@ -134,19 +137,36 @@ public actor EnclaveAttestationClient {
     ///   and the enclave's `identity_hash` (hex) for the same transaction.
     public func attest(userId: String, deviceId: String, secretHex: String, identityKeyHex: String,
                        voterPubKeyHex: String, pollId: String) async throws -> (signature: Data, identityHash: String) {
+        let a = try await attestKey(userId: userId, deviceId: deviceId, secretHex: secretHex, identityKeyHex: identityKeyHex,
+                                    voterPubKeyHex: voterPubKeyHex, pollId: pollId)
+        return (a.signature, a.identityHash)
+    }
+
+    /// `attest` for a key that may be hybrid: with `voterPubKeyPqHex` (its
+    /// ML-DSA-65 half) the MAC also covers that key's SHA-256, so it can't be
+    /// swapped on the way in, and the enclave answers `signaturePq`, its own
+    /// ML-DSA-65 binding of both keys.
+    public func attestKey(userId: String, deviceId: String, secretHex: String, identityKeyHex: String,
+                          voterPubKeyHex: String, pollId: String, voterPubKeyPqHex: String? = nil) async throws -> (signature: Data, identityHash: String, signaturePq: String?) {
         guard let secret = Data(hexString: secretHex) else { throw EnclaveAttestationError.invalidSignatureHex }
         let timestamp = ISO8601DateFormatter().string(from: Date())
-        let message = ["shyware-ballot-key-request-v1", userId, deviceId, voterPubKeyHex, pollId, timestamp].joined(separator: "\n")
-        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: secret))
+        var fields = ["shyware-ballot-key-request-v1", userId, deviceId, voterPubKeyHex, pollId, timestamp]
+        if let voterPubKeyPqHex {
+            guard let raw = Data(hexString: voterPubKeyPqHex) else { throw EnclaveAttestationError.invalidSignatureHex }
+            fields.append("pq:" + SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined())
+        }
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(fields.joined(separator: "\n").utf8), using: SymmetricKey(data: secret))
             .map { String(format: "%02x", $0) }.joined()
-        let decoded: EnclaveAttestationResponse = try await postJSON("/attest", [
+        var body: [String: String] = [
             "user_id": userId, "device_id": deviceId, "voter_pub_key": voterPubKeyHex, "poll_id": pollId,
             "timestamp": timestamp, "mac": mac, "identity_key": identityKeyHex,
-        ])
+        ]
+        if let voterPubKeyPqHex { body["voter_pub_key_pq"] = voterPubKeyPqHex }
+        let decoded: EnclaveAttestationResponse = try await postJSON("/attest", body)
         guard let sigBytes = Data(hexString: decoded.idvAttestationSigHex) else {
             throw EnclaveAttestationError.invalidSignatureHex
         }
-        return (sigBytes, decoded.identityHash)
+        return (sigBytes, decoded.identityHash, decoded.idvAttestationSigPq)
     }
 
     /// Requests an "I voted" stamp (`POST /participation-stamp`): the enclave
