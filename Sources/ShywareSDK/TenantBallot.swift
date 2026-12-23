@@ -174,6 +174,8 @@ public struct OrgClient: Sendable {
         var b: [String: Any] = ["question": question, "options": options, "voting_method": votingMethod]; b["duration_seconds"] = durationSeconds
         return try await obj("POST", "\(prefix)/\(id(orgId))/proposals", b)
     }
+    /// Closes a proposal (an open-ended one, or a deadline one early); proposers may close.
+    public func closeProposal(_ orgId: String, pollId: String) async throws -> [String: Any] { try await obj("POST", "\(prefix)/\(id(orgId))/proposals/\(id(pollId))/close") }
     public func records(_ orgId: String, pollId: String) async throws -> [String: Any] { try await obj("GET", "\(prefix)/\(id(orgId))/proposals/\(id(pollId))/records") }
     public func fetchGrant(_ orgId: String, pollId: String, holderRef: String) async throws -> [String: Any] {
         try await obj("POST", "\(prefix)/\(id(orgId))/proposals/\(id(pollId))/grant", ["holder_ref": holderRef])
