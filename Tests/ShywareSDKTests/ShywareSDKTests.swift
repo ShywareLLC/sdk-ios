@@ -1,5 +1,6 @@
 import XCTest
 import Network
+import CryptoKit
 @testable import ShywareSDK
 
 final class ShywareSDKTests: XCTestCase {
@@ -359,6 +360,61 @@ final class ShywareSDKTests: XCTestCase {
         XCTAssertFalse(cacheAfter)
     }
 
+    // No key on the device: findMyBallot asks the RA with a freshly enrolled
+    // key and reads the choices from the public ledger; the RA answers the
+    // ballot id only. The relay serves /votes as a map keyed by ballot id.
+    func testFindMyBallotFallsBackToTheReconciledRead() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VotingTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        EnclaveAttestationClient.testProtocolClasses = [VotingTestURLProtocol.self]
+        defer { session.invalidateAndCancel(); VotingTestURLProtocol.handler = nil; EnclaveAttestationClient.testProtocolClasses = nil }
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(makeManifest(signingRequired: false, signingBackend: "none"))) as! [String: Any]
+        var identity = json["identity"] as! [String: Any]
+        identity["attestation_service_base_url"] = "https://enclave.test"
+        json["identity"] = identity
+        let manifest = try JSONDecoder().decode(ShyConfig.self, from: JSONSerialization.data(withJSONObject: json))
+        let scope = UUID().uuidString
+        let store = KeychainVoterKeyStore(appId: manifest.app.id, storageScope: scope)
+        defer { store.deleteAll() }
+        try store.saveData(JSONSerialization.data(withJSONObject: ["device_id": UUID().uuidString, "secret_hex": String(repeating: "ab", count: 32), "identity_key_hex": String(repeating: "cd", count: 32)]), account: "device-secret:u1")
+        let client = try VotingClient.from(manifest, storageScope: scope, session: session)
+        await client.setAttestingUser("u1")
+        let identityHash = String(repeating: "e", count: 64)
+        var targetBody: [String: Any]?
+        VotingTestURLProtocol.handler = { request in
+            switch (request.url?.host, request.url?.path) {
+            case ("enclave.test", "/attest"):
+                let sent = try JSONSerialization.jsonObject(with: Self.requestBody(request)) as? [String: Any] ?? [:]
+                return try JSONSerialization.data(withJSONObject: ["idv_attestation_sig": String(repeating: "11", count: 64), "identity_hash": identityHash, "voter_pub_key": sent["voter_pub_key"] ?? "", "poll_id": "p1", "session_id": ""])
+            case (_, "/recovery/target"):
+                targetBody = try JSONSerialization.jsonObject(with: Self.requestBody(request)) as? [String: Any]
+                return Data(#"{"submission_id":"b2"}"#.utf8)
+            case (_, "/polls/p1/votes"):
+                return Data(#"{"b1":{"ballot_id":"b1","choices":["no"],"voter_pub_key_hash":"x","superseded":true},"b2":{"ballot_id":"b2","choices":["yes"],"voter_pub_key_hash":"y"}}"#.utf8)
+            default:
+                return Data("{}".utf8)
+            }
+        }
+        let mine = try await client.findMyBallot(pollId: "p1")
+        XCTAssertEqual(mine?.ballotId, "b2")
+        XCTAssertEqual(mine?.choices, ["yes"])
+        XCTAssertEqual(targetBody?["identity_hash"] as? String, identityHash)
+        XCTAssertEqual(targetBody?["poll_id"] as? String, "p1")
+        let pub = try XCTUnwrap(targetBody?["voter_pub_key"] as? String)
+        let ts = try XCTUnwrap(targetBody?["timestamp"] as? Int)
+        let sig = try XCTUnwrap(Data(base64Encoded: targetBody?["device_sig"] as? String ?? ""))
+        let key = try Curve25519.Signing.PublicKey(rawRepresentation: XCTUnwrap(Data(hexString: pub)))
+        XCTAssertTrue(key.isValidSignature(sig, for: Data(VotingClient.reconcileReadMessage(scope: "p1", identityHash: identityHash, timestamp: ts).utf8)))
+        XCTAssertEqual(store.ledgerPollIds(), [], "the read key is not kept: the read cache is off")
+
+        // No live ballot for this identity: the RA answers 404 and nothing is found.
+        VotingTestURLProtocol.status = { $0.url?.path == "/recovery/target" ? 404 : 200 }
+        defer { VotingTestURLProtocol.status = nil }
+        let none = try await client.findMyBallot(pollId: "p1")
+        XCTAssertNil(none)
+    }
+
     func testReadCacheNeverKeepsKeysUnderAWriteOnlyPosture() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [VotingTestURLProtocol.self]
@@ -600,12 +656,13 @@ final class ShywareSDKTests: XCTestCase {
 
 private final class VotingTestURLProtocol: URLProtocol {
     static var handler: ((URLRequest) throws -> Data)?
+    static var status: ((URLRequest) -> Int)?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         do {
             let data = try Self.handler!(request)
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            let response = HTTPURLResponse(url: request.url!, statusCode: Self.status?(request) ?? 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)

@@ -480,12 +480,55 @@ public actor VotingClient {
     /// Returns nil when this device holds no key for the poll, or the key has
     /// no current ballot (never cast, withdrawn, still queued, or cast from
     /// another device). Write-only posture reads nothing back.
+    ///
+    /// Without a key on this device (the write-only default, or the read
+    /// cache wiped), it asks the reconciling authority: a fresh key the
+    /// enclave enrolls for this identity proves who is asking, and the RA
+    /// answers with the live ballot's id only, never its choices (claim 56;
+    /// core api/server/reconcile_read.go). The choices are then read from the
+    /// public ledger like anyone's.
     public func findMyBallot(pollId: String) async throws -> VoteRecord? {
         if effectivePosture().writeOnly { return nil }
-        guard let key = try sessionVoterKeys[pollId] ?? voterKeyStore.existingKey(forPollId: pollId) else { return nil }
-        let votes = try await getVotes(pollId)
-        return Self.ownBallot(in: votes, publicKeyHex: key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined(), pollId: pollId)
+        if let key = try sessionVoterKeys[pollId] ?? voterKeyStore.existingKey(forPollId: pollId),
+           let mine = Self.ownBallot(in: try await getVotes(pollId), publicKeyHex: Self.hex(key.publicKey.rawRepresentation), pollId: pollId) {
+            return mine
+        }
+        guard let id = try await reconciledRead(pollId: pollId) else { return nil }
+        return try await getVotes(pollId).first { $0.ballotId == id && !$0.superseded }
     }
+
+    static func reconcileReadMessage(scope: String, identityHash: String, timestamp: Int) -> String {
+        "shyware-recovery-target:v1:\(scope):\(identityHash):\(timestamp)"
+    }
+
+    private struct ReconciledReadResponse: Decodable {
+        let submissionId: String
+        enum CodingKeys: String, CodingKey { case submissionId = "submission_id" }
+    }
+
+    /// POST /recovery/target: the RA's answer, a ballot id, or nil when this
+    /// identity has no live ballot (404) or the device isn't enrolled.
+    private func reconciledRead(pollId: String) async throws -> String? {
+        guard let userId = attestingUserId, enclaveClient != nil, deviceSecret(for: userId) != nil else { return nil }
+        let key = try voterKey(for: pollId)
+        let publicKeyHex = Self.hex(key.publicKey.rawRepresentation)
+        guard let attested = try await attestBallotKey(pollId: pollId, voterPubKeyHex: publicKeyHex, diditSessionId: nil) else { return nil }
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let deviceSig = try key.signature(for: Data(Self.reconcileReadMessage(scope: pollId, identityHash: attested.identityHash, timestamp: timestamp).utf8))
+        let body: [String: Any] = [
+            "poll_id": pollId, "identity_hash": attested.identityHash, "voter_pub_key": publicKeyHex,
+            "idv_attestation_sig": Self.hex(attested.signature), "timestamp": timestamp,
+            "device_sig": deviceSig.base64EncodedString(),
+        ]
+        do {
+            let answer: ReconciledReadResponse = try await post("/recovery/target", body: body)
+            return answer.submissionId
+        } catch let error as ShywareError where error.statusCode == 404 {
+            return nil
+        }
+    }
+
+    private static func hex<D: DataProtocol>(_ bytes: D) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
 
     public static func ballotOwnerCommitment(publicKeyHex: String, pollId: String) -> String {
         SHA256.hash(data: Data("partition-migration-auth:\(publicKeyHex):\(pollId)".utf8))

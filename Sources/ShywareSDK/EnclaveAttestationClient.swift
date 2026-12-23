@@ -75,6 +75,8 @@ public enum EnclaveAttestationError: Error, LocalizedError {
 public actor EnclaveAttestationClient {
     private let baseURL: String
     private let session: URLSession
+    /// Tests only: URLProtocol classes for the enclave session (nil in apps).
+    nonisolated(unsafe) static var testProtocolClasses: [AnyClass]?
     /// The service's Oblivious HTTP key configuration, when pinned: every
     /// call is then sealed to it and posted to `baseURL + "/ohttp"` on the
     /// same pinned session.
@@ -114,6 +116,7 @@ public actor EnclaveAttestationClient {
             self.ohttpKeyConfig = ohttpKeyConfigHex.map { Data(hexString: $0) ?? Data() }
         }
         let config = URLSessionConfiguration.ephemeral
+        if let classes = Self.testProtocolClasses { config.protocolClasses = classes }
         let delegate: URLSessionDelegate? = pinnedHost.map { host in
             EnclaveCertificatePinningDelegate(pinnedHost: host, pinnedSPKISHA256Base64: pinnedSPKISHA256Base64 ?? "")
         }
