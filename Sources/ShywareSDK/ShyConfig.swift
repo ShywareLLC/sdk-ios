@@ -269,17 +269,24 @@ public struct ReceiptsConfig: Codable, Sendable {
     /// The calling app should resolve the device IP to a country code and
     /// set `network.hostile = true` when the code appears in this list.
     public let highRiskRegionBlocklist: [String]
+    /// Opt-in: keep each poll's signing key on the device across sessions, so
+    /// the app can find and change its own ballot later. Off (the default),
+    /// keys live for the session only, write-only.
+    public let localKeyPersistence: Bool
     enum CodingKeys: String, CodingKey {
         case matchStore = "match_store"
         case userAccess = "user_access"
         case doubleVoteEnforcement = "double_vote_enforcement"
         case highRiskRegionBlocklist = "high_risk_region_blocklist"
+        case localKeyPersistence = "local_key_persistence"
     }
     public init(matchStore: String = "canonical", userAccess: String = "no_access",
-                doubleVoteEnforcement: String = "strict", highRiskRegionBlocklist: [String] = []) {
+                doubleVoteEnforcement: String = "strict", highRiskRegionBlocklist: [String] = [],
+                localKeyPersistence: Bool = false) {
         self.matchStore = matchStore; self.userAccess = userAccess
         self.doubleVoteEnforcement = doubleVoteEnforcement
         self.highRiskRegionBlocklist = highRiskRegionBlocklist
+        self.localKeyPersistence = localKeyPersistence
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -287,6 +294,7 @@ public struct ReceiptsConfig: Codable, Sendable {
         userAccess = try c.decode(String.self, forKey: .userAccess)
         doubleVoteEnforcement = try c.decode(String.self, forKey: .doubleVoteEnforcement)
         highRiskRegionBlocklist = (try? c.decodeIfPresent([String].self, forKey: .highRiskRegionBlocklist)) ?? []
+        localKeyPersistence = (try? c.decodeIfPresent(Bool.self, forKey: .localKeyPersistence)) ?? false
     }
 }
 

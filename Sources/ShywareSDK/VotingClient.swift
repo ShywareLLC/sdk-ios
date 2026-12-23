@@ -482,7 +482,7 @@ public actor VotingClient {
     /// another device). Write-only posture reads nothing back.
     public func findMyBallot(pollId: String) async throws -> VoteRecord? {
         if effectivePosture().writeOnly { return nil }
-        guard let key = try voterKeyStore.existingKey(forPollId: pollId) else { return nil }
+        guard let key = try sessionVoterKeys[pollId] ?? voterKeyStore.existingKey(forPollId: pollId) else { return nil }
         let votes = try await getVotes(pollId)
         return Self.ownBallot(in: votes, publicKeyHex: key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined(), pollId: pollId)
     }
@@ -1100,8 +1100,15 @@ public actor VotingClient {
         voterKeyStore.ledgerPollIds()
     }
 
+    /// Write-only is the default: each poll's key lives in memory for this
+    /// session and is never written to the Keychain, so a seized phone holds
+    /// nothing that finds a ballot on the public ledger. A deployment that
+    /// wants the app to show and change votes later opts in with
+    /// receipts.local_key_persistence (and then only outside write-only
+    /// posture). A key already stored (an earlier cast) is still used, so a
+    /// retry is the same voter.
     private func voterKey(for pollId: String) throws -> Curve25519.Signing.PrivateKey {
-        if !effectivePosture().writeOnly { return try voterKeyStore.keypair(forPollId: pollId) }
+        if manifest.receipts.localKeyPersistence && !effectivePosture().writeOnly { return try voterKeyStore.keypair(forPollId: pollId) }
         if let key = sessionVoterKeys[pollId] { return key }
         // Reuse an existing key to preserve enclave retry authorization, without a new write.
         let key = try voterKeyStore.existingKey(forPollId: pollId) ?? Curve25519.Signing.PrivateKey()
