@@ -176,6 +176,13 @@ public struct OrgClient: Sendable {
     }
     /// Closes a proposal (an open-ended one, or a deadline one early); proposers may close.
     public func closeProposal(_ orgId: String, pollId: String) async throws -> [String: Any] { try await obj("POST", "\(prefix)/\(id(orgId))/proposals/\(id(pollId))/close") }
+    /// Reopens a closed proposal; without a duration it runs until closed again.
+    public func reopenProposal(_ orgId: String, pollId: String, durationSeconds: Int? = nil) async throws -> [String: Any] {
+        var b: [String: Any] = [:]; b["duration_seconds"] = durationSeconds
+        return try await obj("POST", "\(prefix)/\(id(orgId))/proposals/\(id(pollId))/reopen", b)
+    }
+    /// Deletes the proposal and all its records, on the chain and off it.
+    public func deleteProposal(_ orgId: String, pollId: String) async throws -> [String: Any] { try await obj("DELETE", "\(prefix)/\(id(orgId))/proposals/\(id(pollId))") }
     public func records(_ orgId: String, pollId: String) async throws -> [String: Any] { try await obj("GET", "\(prefix)/\(id(orgId))/proposals/\(id(pollId))/records") }
     public func fetchGrant(_ orgId: String, pollId: String, holderRef: String) async throws -> [String: Any] {
         try await obj("POST", "\(prefix)/\(id(orgId))/proposals/\(id(pollId))/grant", ["holder_ref": holderRef])
