@@ -1107,8 +1107,38 @@ public actor VotingClient {
     /// receipts.local_key_persistence (and then only outside write-only
     /// posture). A key already stored (an earlier cast) is still used, so a
     /// retry is the same voter.
+    /// The persistent read cache: whether this device keeps its poll keys,
+    /// so the app can show and change votes without the reconciling
+    /// authority. The person's choice, kept in the Keychain; without one,
+    /// the manifest's receipts.local_key_persistence (default off). The
+    /// panic wipe (ShywareWipe.erase) removes the choice with the keys.
+    public var readCache: Bool {
+        switch voterKeyStore.data(account: KeychainVoterKeyStore.readCacheAccount).map({ String(decoding: $0, as: UTF8.self) }) {
+        case "on": return true
+        case "off": return false
+        default: return manifest.receipts.localKeyPersistence
+        }
+    }
+
+    /// Turns the read cache on or off. On: this session's keys and every
+    /// later key are kept (never under a write-only posture). Off is the
+    /// wipe: every poll key this device holds, in the Keychain or in memory,
+    /// is erased and the device is write-only again; the device's enclave
+    /// enrollment and vote-share grant key stay. A vote cast before stays on the ledger, and
+    /// findMyBallot finds it again through the reconciled read.
+    public func setReadCache(_ enabled: Bool) throws {
+        try voterKeyStore.saveData(Data((enabled ? "on" : "off").utf8), account: KeychainVoterKeyStore.readCacheAccount)
+        if enabled {
+            guard !effectivePosture().writeOnly else { return }
+            for (pollId, key) in sessionVoterKeys { try voterKeyStore.store(key, forPollId: pollId) }
+        } else {
+            voterKeyStore.ledgerPollIds().forEach { voterKeyStore.deleteKey(forPollId: $0) }
+            sessionVoterKeys.removeAll()
+        }
+    }
+
     private func voterKey(for pollId: String) throws -> Curve25519.Signing.PrivateKey {
-        if manifest.receipts.localKeyPersistence && !effectivePosture().writeOnly { return try voterKeyStore.keypair(forPollId: pollId) }
+        if readCache && !effectivePosture().writeOnly { return try voterKeyStore.keypair(forPollId: pollId) }
         if let key = sessionVoterKeys[pollId] { return key }
         // Reuse an existing key to preserve enclave retry authorization, without a new write.
         let key = try voterKeyStore.existingKey(forPollId: pollId) ?? Curve25519.Signing.PrivateKey()

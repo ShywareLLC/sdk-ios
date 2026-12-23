@@ -237,8 +237,8 @@ final class ShywareSDKTests: XCTestCase {
     }
 
     /// A manifest with a posture endpoint, so the client can fetch a presence challenge.
-    private func makePresenceManifest() throws -> ShyConfig {
-        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(makeManifest(signingRequired: false, signingBackend: "none", writeOnlyOnUntrustedDeviceAttestation: true))) as! [String: Any]
+    private func makePresenceManifest(writeOnlyOnUntrustedDeviceAttestation: Bool = true) throws -> ShyConfig {
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(makeManifest(signingRequired: false, signingBackend: "none", writeOnlyOnUntrustedDeviceAttestation: writeOnlyOnUntrustedDeviceAttestation))) as! [String: Any]
         var deployment = json["deployment"] as! [String: Any]
         deployment["posture_endpoint"] = "/posture"
         json["deployment"] = deployment
@@ -325,6 +325,58 @@ final class ShywareSDKTests: XCTestCase {
         await client.clearSession()
         _ = try await client.startVoteRecovery(pollId: poll, enrollmentSessionId: "enrollment")
         XCTAssertNotEqual(publicKeys[0], publicKeys[2])
+    }
+
+    // The wipe is the read-cache switch: on keeps keys, off erases them.
+    func testReadCacheSwitchKeepsThenWipesPollKeys() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VotingTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); VotingTestURLProtocol.handler = nil }
+        let manifest = try makePresenceManifest(writeOnlyOnUntrustedDeviceAttestation: false)
+        let scope = UUID().uuidString
+        let store = KeychainVoterKeyStore(appId: manifest.app.id, storageScope: scope)
+        defer { store.deleteAll() }
+        let client = try VotingClient.from(manifest, storageScope: scope, session: session)
+        await client.setDevicePresenceProvider { _, _ in DevicePresenceVerdict(vpnActive: false, locationKnown: true, inRestrictedRegion: false) }
+        VotingTestURLProtocol.handler = { request in
+            if request.url?.path == "/posture" { return Self.postureWithChallenge }
+            return Data(#"{"session_id":"fresh-biometric","url":"https://verify.didit.me/session"}"#.utf8)
+        }
+        let poll = UUID().uuidString
+        let cacheBefore = await client.readCache
+        XCTAssertFalse(cacheBefore)
+        _ = try await client.startVoteRecovery(pollId: poll, enrollmentSessionId: "enrollment")
+        XCTAssertEqual(store.ledgerPollIds(), [])
+        try await client.setReadCache(true)
+        XCTAssertEqual(store.ledgerPollIds(), [poll])
+        let reopened = try VotingClient.from(manifest, storageScope: scope, session: session)
+        let cacheReopened = await reopened.readCache
+        XCTAssertTrue(cacheReopened)
+        try await client.setReadCache(false)
+        XCTAssertEqual(store.ledgerPollIds(), [])
+        let cacheAfter = await client.readCache
+        XCTAssertFalse(cacheAfter)
+    }
+
+    func testReadCacheNeverKeepsKeysUnderAWriteOnlyPosture() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VotingTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); VotingTestURLProtocol.handler = nil }
+        let manifest = try makePresenceManifest()
+        let scope = UUID().uuidString
+        let store = KeychainVoterKeyStore(appId: manifest.app.id, storageScope: scope)
+        defer { store.deleteAll() }
+        let client = try VotingClient.from(manifest, storageScope: scope, session: session)
+        await client.setDevicePresenceProvider { _, _ in DevicePresenceVerdict(vpnActive: false, locationKnown: true, inRestrictedRegion: false) }
+        VotingTestURLProtocol.handler = { request in
+            if request.url?.path == "/posture" { return Self.postureWithChallenge }
+            return Data(#"{"session_id":"fresh-biometric","url":"https://verify.didit.me/session"}"#.utf8)
+        }
+        try await client.setReadCache(true)
+        _ = try await client.startVoteRecovery(pollId: UUID().uuidString, enrollmentSessionId: "enrollment")
+        XCTAssertEqual(store.ledgerPollIds(), [])
     }
 
     func testRecoverySendsNothingFromATunnelledOrRestrictedDevice() async throws {

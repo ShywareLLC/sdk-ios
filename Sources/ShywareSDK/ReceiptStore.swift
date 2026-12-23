@@ -222,6 +222,19 @@ public class KeychainVoterKeyStore {
 
     static let voteShareGrantAccount = "vote-share-grants"
 
+    /// The person's read-cache choice ("on"/"off"); not a poll key.
+    static let readCacheAccount = "read-cache"
+
+    /// Deletes one poll's key.
+    public func deleteKey(forPollId pollId: String) {
+        SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: pollId] as CFDictionary)
+    }
+
+    /// Keeps a key made in memory (the read cache turned on mid-session).
+    public func store(_ key: Curve25519.Signing.PrivateKey, forPollId pollId: String) throws {
+        try save(key, pollId: pollId)
+    }
+
     /// Whether any per-poll keys are kept (enrollment aside).
     public var holdsLedgerKeys: Bool { !ledgerAccounts().isEmpty }
 
@@ -238,7 +251,7 @@ public class KeychainVoterKeyStore {
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let items = result as? [[String: Any]] else { return [] }
         return items.compactMap { $0[kSecAttrAccount as String] as? String }
-            .filter { !Self.isDeviceEnrollment(account: $0) }
+            .filter { !Self.isDeviceEnrollment(account: $0) && $0 != Self.readCacheAccount }
     }
 
     public enum VoterKeyStoreError: Error {
