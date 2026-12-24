@@ -43,13 +43,25 @@ public enum TenantBallot {
     private static func nonce() -> String { hex((0..<32).map { _ in UInt8.random(in: 0...255) }) }
     public static func pubHex(_ key: Curve25519.Signing.PrivateKey) -> String { hex(key.publicKey.rawRepresentation) }
 
-    private static func base(pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, beacon: Beacon, sig: Data) -> [String: Any] {
+    /// The ML-DSA-65 half of `key` (hex) for a hybrid enrollment, or nil before iOS 26.
+    public static func pqPublicKeyHex(_ key: Curve25519.Signing.PrivateKey) -> String? { VoterPqKey(ed25519Seed: key.rawRepresentation)?.publicKeyHex }
+
+    // msg: the device message; both halves sign it. A hybrid enrollment (the
+    // enclave bound the key's ML-DSA-65 half) adds voter_pub_key_pq,
+    // voter_sig_pq and idv_attestation_sig_pq.
+    private static func base(pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, beacon: Beacon, msg: Data) throws -> [String: Any] {
+        let sig = try key.signature(for: msg)
         var d: [String: Any] = [
             "scoping_id": pollId, "voter_pub_key": pubHex(key), "identity_hash": enrollment.identityHash,
             "idv_attestation_sig": enrollment.signatureHex, "beacon_block_hash": beacon.hash.lowercased(),
             "beacon_block_height": beacon.height, "voter_sig": sig.base64EncodedString(),
         ]
         if let w = enrollment.weight { d["weight"] = w }
+        if let pqSig = enrollment.signaturePqBase64, let pq = VoterPqKey(ed25519Seed: key.rawRepresentation) {
+            d["voter_pub_key_pq"] = pq.publicKeyHex
+            d["voter_sig_pq"] = try pq.signature(for: msg).base64EncodedString()
+            d["idv_attestation_sig_pq"] = pqSig
+        }
         return d
     }
 
@@ -57,8 +69,8 @@ public enum TenantBallot {
     public static func cast(pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String]) throws -> Ballot {
         guard !choices.isEmpty else { throw EnrollmentRefusal(status: 0, code: nil, message: "choices are required") }
         let n = nonce()
-        var d = base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon,
-                     sig: try key.signature(for: BallotSigMessage.cast(nonce: n, pollId: pollId, choices: choices)))
+        var d = try base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon,
+                         msg: BallotSigMessage.cast(nonce: n, pollId: pollId, choices: choices))
         d["submission_nonce"] = n; d["choices"] = choices
         return Ballot(envelope: ["type": 2, "data": d], submissionId: submissionId(beaconHashHex: beacon.hash.lowercased(), nonceHex: n))
     }
@@ -67,8 +79,8 @@ public enum TenantBallot {
     public static func change(pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String],
                               oldSubmissionId: String, recoveryAuthorization: [String: Any]? = nil) throws -> Ballot {
         let n = nonce()
-        var d = base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon,
-                     sig: try key.signature(for: BallotSigMessage.update(nonce: n, pollId: pollId, choices: choices)))
+        var d = try base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon,
+                         msg: BallotSigMessage.update(nonce: n, pollId: pollId, choices: choices))
         d["old_submission_id"] = oldSubmissionId; d["new_submission_nonce"] = n; d["new_choices"] = choices
         if let recoveryAuthorization { d["recovery_authorization"] = recoveryAuthorization }
         return Ballot(envelope: ["type": 6, "data": d], submissionId: submissionId(beaconHashHex: beacon.hash.lowercased(), nonceHex: n))

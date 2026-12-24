@@ -18,6 +18,21 @@ final class TenantBallotTests: XCTestCase {
         XCTAssertEqual(b.submissionId, TenantBallot.submissionId(beaconHashHex: String(repeating: "ab", count: 32), nonceHex: d["submission_nonce"] as! String))
     }
 
+    func testHybridEnrollmentAddsBothPqHalves() throws {
+        guard #available(iOS 26.0, macOS 26.0, *) else { throw XCTSkip("ML-DSA needs iOS 26 / macOS 26") }
+        let key = Curve25519.Signing.PrivateKey()
+        let plain = try TenantBallot.cast(pollId: "o1-p", key: key, enrollment: enrollment, beacon: beacon, choices: ["yes"]).envelope["data"] as! [String: Any]
+        XCTAssertNil(plain["voter_pub_key_pq"])
+        var hybrid = enrollment; hybrid.signaturePqBase64 = "cHE="
+        let d = try TenantBallot.cast(pollId: "o1-p", key: key, enrollment: hybrid, beacon: beacon, choices: ["yes"]).envelope["data"] as! [String: Any]
+        let pqHex = try XCTUnwrap(TenantBallot.pqPublicKeyHex(key))
+        XCTAssertEqual(d["voter_pub_key_pq"] as? String, pqHex)
+        XCTAssertEqual(d["idv_attestation_sig_pq"] as? String, "cHE=")
+        let pub = try MLDSA65.PublicKey(rawRepresentation: Data(hexString: pqHex)!)
+        let msg = BallotSigMessage.cast(nonce: d["submission_nonce"] as! String, pollId: "o1-p", choices: ["yes"])
+        XCTAssertTrue(pub.isValidSignature(Data(base64Encoded: d["voter_sig_pq"] as! String)!, for: msg))
+    }
+
     func testChangeAndRecoveryTarget() throws {
         let key = Curve25519.Signing.PrivateKey()
         let b = try TenantBallot.change(pollId: "o1-p", key: key, enrollment: enrollment, beacon: beacon, choices: ["no"], oldSubmissionId: String(repeating: "22", count: 32))
