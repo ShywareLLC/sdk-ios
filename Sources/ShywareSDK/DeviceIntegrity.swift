@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(DeviceCheck)
+import DeviceCheck
+#endif
 import CryptoKit
 #if canImport(MachO)
 import MachO
@@ -17,13 +20,27 @@ public struct DeviceIntegrityReport: Codable, Equatable, Sendable {
     public var build: String
     public var textHash: String
     public var signals: [String]
+    /// DeviceCheck token: Apple's per-phone bits let the relay remember a
+    /// block across reinstalls. Nil where DeviceCheck is unsupported.
+    public var deviceToken: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case build, textHash = "text_hash", signals
+        case build, textHash = "text_hash", signals, deviceToken = "device_token"
     }
 }
 
 public enum DeviceIntegrity {
+    /// A fresh DeviceCheck token (base64), or nil on the simulator, in DEBUG
+    /// builds, or where DeviceCheck is unsupported.
+    public static func deviceCheckToken() async -> String? {
+        #if canImport(DeviceCheck) && !targetEnvironment(simulator) && !DEBUG
+        guard DCDevice.current.isSupported else { return nil }
+        return try? await DCDevice.current.generateToken().base64EncodedString()
+        #else
+        return nil
+        #endif
+    }
+
     /// Libraries tweak loaders and instrumentation inject into apps.
     static let injectedLibraries = [
         "mobilesubstrate", "substrateloader", "substrateinserter", "libsubstrate", "substitute",
@@ -122,6 +139,8 @@ extension AppAttestProvider {
                                 relay: URL, idToken: String,
                                 session: URLSession = .shared) async throws -> Bool {
         try await attestKey()
+        var report = report
+        if report.deviceToken == nil { report.deviceToken = await DeviceIntegrity.deviceCheckToken() }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let body = try encoder.encode(report)
@@ -158,7 +177,10 @@ extension AppAttestProvider {
     @discardableResult
     public func completeDeviceClear(sessionId: String, enrollmentSessionId: String, relay: URL, idToken: String,
                                     session: URLSession = .shared) async throws -> Bool {
-        let data = try await signedRelayPost("attest/clear", body: ["session_id": sessionId, "enrollment_session_id": enrollmentSessionId],
+        var body = ["session_id": sessionId, "enrollment_session_id": enrollmentSessionId]
+        // Clears the phone's DeviceCheck block bit along with the key.
+        if let deviceToken = await DeviceIntegrity.deviceCheckToken() { body["device_token"] = deviceToken }
+        let data = try await signedRelayPost("attest/clear", body: body,
                                              relay: relay, idToken: idToken, session: session)
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["cleared"] as? Bool ?? false
     }
