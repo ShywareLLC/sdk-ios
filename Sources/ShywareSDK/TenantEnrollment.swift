@@ -13,7 +13,7 @@
 //      holder (ShywareIdentusHolder, or a wallet app) answers the request.
 //
 // The enclave statement is the same everywhere:
-//   idv_attestation_sig = Ed25519_enclave( sha256(device_pub || signed_scope || identity_hash) )
+//   idv_attestation_sig = ML-DSA-65_enclave( sha256(device_pub || signed_scope || identity_hash) )
 // No UI here.
 
 import CryptoKit
@@ -43,8 +43,6 @@ public struct ScopeAttestation: Sendable, Equatable {
     public let signedScope: String?
     /// On a weighted poll, the weight the enrollment binds (from the tenant's grant).
     public var weight: Int? = nil
-    /// idv_attestation_sig_pq (base64), when the enclave bound a hybrid pair's ML-DSA-65 public key.
-    public var signaturePqBase64: String? = nil
     /// Base64, as the chain takes it.
     public var signatureBase64: String { (Data(hexString: signatureHex) ?? Data()).base64EncodedString() }
 }
@@ -65,24 +63,18 @@ public enum TenantEnrollment {
 
     /// The device's proof for one request: an HMAC with its credential over the
     /// key and scope (`shyware-ballot-key-request-v1`), fresh at the enclave.
-    /// `devicePqPubHex`: a hybrid pair's ML-DSA-65 public key (hex); the MAC then covers its SHA-256 too.
-    public static func deviceProof(device: DiditDevice, devicePubHex: String, scope: String, now: Date = Date(), devicePqPubHex: String? = nil) throws -> [String: String] {
+    public static func deviceProof(device: DiditDevice, devicePubHex: String, scope: String, now: Date = Date()) throws -> [String: String] {
         guard let secret = Data(hexString: device.secretHex) else { throw EnclaveAttestationError.invalidSignatureHex }
         let timestamp = ISO8601DateFormatter.withFractions.string(from: now)
-        var lines = ["shyware-ballot-key-request-v1", device.userId, device.deviceId, devicePubHex, scope, timestamp]
-        if let devicePqPubHex {
-            guard let pq = Data(hexString: devicePqPubHex) else { throw EnclaveAttestationError.invalidSignatureHex }
-            lines.append("pq:" + SHA256.hash(data: pq).map { String(format: "%02x", $0) }.joined())
-        }
-        let message = lines.joined(separator: "\n")
+        let message = ["shyware-ballot-key-request-v1", device.userId, device.deviceId, devicePubHex, scope, timestamp].joined(separator: "\n")
         let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: secret))
             .map { String(format: "%02x", $0) }.joined()
         return ["user_id": device.userId, "device_id": device.deviceId, "timestamp": timestamp, "mac": mac, "identity_key": device.identityKeyHex]
     }
 
-    /// A fresh Ed25519 device key and its public key (hex), for one scope.
-    public static func newDeviceKey() -> (key: Curve25519.Signing.PrivateKey, pubHex: String) {
-        let key = Curve25519.Signing.PrivateKey()
+    /// A fresh ML-DSA-65 device key and its public key (hex), for one scope.
+    public static func newDeviceKey() -> (key: VoterKey, pubHex: String) {
+        let key = VoterKey()
         return (key, key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined())
     }
 }
@@ -118,12 +110,11 @@ public actor TenantEnrollmentClient {
 
     /// The enclave's statement for one device key and scope (Didit tenants, and the
     /// recovery scope on identus tenants).
-    public func attestScope(device: DiditDevice, devicePubHex: String, scope: String, ledger: String?, devicePqPubHex: String? = nil) async throws -> ScopeAttestation {
-        let proof = try TenantEnrollment.deviceProof(device: device, devicePubHex: devicePubHex, scope: scope, devicePqPubHex: devicePqPubHex)
+    public func attestScope(device: DiditDevice, devicePubHex: String, scope: String, ledger: String?) async throws -> ScopeAttestation {
+        let proof = try TenantEnrollment.deviceProof(device: device, devicePubHex: devicePubHex, scope: scope)
         var body: [String: String] = ["user_id": proof["user_id"]!, "device_id": proof["device_id"]!, "voter_pub_key": devicePubHex, "poll_id": scope,
                                       "timestamp": proof["timestamp"]!, "mac": proof["mac"]!, "identity_key": proof["identity_key"]!]
         if let ledger { body["ledger"] = ledger }
-        if let devicePqPubHex { body["voter_pub_key_pq"] = devicePqPubHex }
         return try attestation(from: try await post("/attest", body))
     }
 
@@ -139,10 +130,9 @@ public actor TenantEnrollmentClient {
     /// Checks once whether the holder's presentation was verified: nil while pending.
     /// `grant`: the tenant authority's grant for this poll (OrgClient.fetchGrant), on tenants that publish authority keys.
     public func checkPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String,
-                                  grant: [String: Any]? = nil, devicePqPubHex: String? = nil) async throws -> ScopeAttestation? {
-        var body: [String: Any] = try TenantEnrollment.deviceProof(device: device, devicePubHex: devicePubHex, scope: scope, devicePqPubHex: devicePqPubHex)
+                                  grant: [String: Any]? = nil) async throws -> ScopeAttestation? {
+        var body: [String: Any] = try TenantEnrollment.deviceProof(device: device, devicePubHex: devicePubHex, scope: scope)
         if let grant { body["grant"] = grant }
-        if let devicePqPubHex { body["voter_pub_key_pq"] = devicePqPubHex }
         body["ledger"] = ledger
         body["scope"] = scope
         body["voter_pub_key"] = devicePubHex
@@ -155,12 +145,11 @@ public actor TenantEnrollmentClient {
 
     /// Polls checkPresentation until the holder answers (default every 2 s, up to 60 s).
     public func awaitPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String,
-                                  interval: Duration = .seconds(2), timeout: Duration = .seconds(60), grant: [String: Any]? = nil,
-                                  devicePqPubHex: String? = nil) async throws -> ScopeAttestation {
+                                  interval: Duration = .seconds(2), timeout: Duration = .seconds(60), grant: [String: Any]? = nil) async throws -> ScopeAttestation {
         let deadline = ContinuousClock.now + timeout
         while true {
             try Task.checkCancellation()
-            if let out = try await checkPresentation(ledger: ledger, scope: scope, device: device, devicePubHex: devicePubHex, presentationId: presentationId, grant: grant, devicePqPubHex: devicePqPubHex) { return out }
+            if let out = try await checkPresentation(ledger: ledger, scope: scope, device: device, devicePubHex: devicePubHex, presentationId: presentationId, grant: grant) { return out }
             if ContinuousClock.now + interval > deadline { throw EnrollmentRefusal(status: 0, code: "timeout", message: "The credential wasn't presented in time.") }
             try await Task.sleep(for: interval)
         }
@@ -171,8 +160,7 @@ public actor TenantEnrollmentClient {
     private func attestation(from out: [String: Any]) throws -> ScopeAttestation {
         guard let ih = out["identity_hash"] as? String, let sig = out["idv_attestation_sig"] as? String, Data(hexString: sig) != nil
         else { throw EnrollmentRefusal(status: 200, code: nil, message: "unexpected attestation response") }
-        return ScopeAttestation(identityHash: ih, signatureHex: sig, signedScope: out["signed_scope"] as? String, weight: out["weight"] as? Int,
-                                signaturePqBase64: out["idv_attestation_sig_pq"] as? String)
+        return ScopeAttestation(identityHash: ih, signatureHex: sig, signedScope: out["signed_scope"] as? String, weight: out["weight"] as? Int)
     }
 
     private func post(_ path: String, _ body: [String: String]) async throws -> [String: Any] {

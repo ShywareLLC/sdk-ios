@@ -313,7 +313,7 @@ final class ShywareSDKTests: XCTestCase {
             XCTAssertEqual(presence["vpn_active"] as? Bool, false)
             XCTAssertEqual(presence["in_restricted_region"] as? Bool, false)
             let publicKey = try XCTUnwrap(body["voter_pub_key"] as? String)
-            XCTAssertEqual(publicKey.count, 64)
+            XCTAssertEqual(publicKey.count, 3904)
             XCTAssertNil(body["private_key"])
             publicKeys.append(publicKey)
             return Data(#"{"session_id":"fresh-biometric","url":"https://verify.didit.me/session"}"#.utf8)
@@ -404,7 +404,7 @@ final class ShywareSDKTests: XCTestCase {
         let pub = try XCTUnwrap(targetBody?["voter_pub_key"] as? String)
         let ts = try XCTUnwrap(targetBody?["timestamp"] as? Int)
         let sig = try XCTUnwrap(Data(base64Encoded: targetBody?["device_sig"] as? String ?? ""))
-        let key = try Curve25519.Signing.PublicKey(rawRepresentation: XCTUnwrap(Data(hexString: pub)))
+        let key = try VoterKey.PublicKey(rawRepresentation: XCTUnwrap(Data(hexString: pub)))
         XCTAssertTrue(key.isValidSignature(sig, for: Data(VotingClient.reconcileReadMessage(scope: "p1", identityHash: identityHash, timestamp: ts).utf8)))
         XCTAssertEqual(store.ledgerPollIds(), [], "the read key is not kept: the read cache is off")
 
@@ -415,13 +415,12 @@ final class ShywareSDKTests: XCTestCase {
         XCTAssertNil(none)
     }
 
-    // Hybrid voter keys: the same ML-DSA-65 key as web and Android from the
-    // same Ed25519 seed, and a cast carries both signatures.
-    func testHybridVoterKeyMatchesTheOtherPlatformsAndSignsTheCast() async throws {
-        guard #available(iOS 26.0, macOS 26.0, *) else { throw XCTSkip("CryptoKit ML-DSA needs iOS 26 / macOS 26") }
-        let vector = try XCTUnwrap(VoterPqKey(ed25519Seed: Data(repeating: 7, count: 32)))
+    // Voter keys: the same ML-DSA-65 key as web, Android and core from the
+    // same seed, and a cast carries one key and one signature.
+    func testVoterKeyMatchesTheOtherPlatformsAndSignsTheCast() async throws {
+        let vector = try VoterKey(rawRepresentation: Data(repeating: 7, count: 32))
         XCTAssertEqual(SHA256.hash(data: try XCTUnwrap(Data(hexString: vector.publicKeyHex))).map { String(format: "%02x", $0) }.joined(),
-                       "78c93c66e7c7ffeaf2febc6d31ea808e477f2470e4ecaf79d97803a6c23ac76d", "the web and Android vector")
+                       "d3a1e51ecf491b79ca7691bd269271f8d8e8d94313a6abcc6c8ae8bc34b5f9aa", "the Node, web and Android vector")
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [VotingTestURLProtocol.self]
@@ -444,8 +443,8 @@ final class ShywareSDKTests: XCTestCase {
             switch request.url?.path {
             case "/attest":
                 attest = try JSONSerialization.jsonObject(with: Self.requestBody(request)) as? [String: Any]
-                return try JSONSerialization.data(withJSONObject: ["idv_attestation_sig": String(repeating: "aa", count: 64), "identity_hash": String(repeating: "e", count: 64),
-                                                                   "voter_pub_key": attest?["voter_pub_key"] ?? "", "poll_id": "p1", "session_id": "", "idv_attestation_sig_pq": "UFE="])
+                return try JSONSerialization.data(withJSONObject: ["idv_attestation_sig": String(repeating: "aa", count: 3309), "identity_hash": String(repeating: "e", count: 64),
+                                                                   "voter_pub_key": attest?["voter_pub_key"] ?? "", "poll_id": "p1", "session_id": ""])
             case "/health":
                 return Data("{\"result\":{\"sync_info\":{\"latest_block_hash\":\"\(String(repeating: "11", count: 32))\",\"latest_block_height\":\"1\"}}}".utf8)
             default:
@@ -455,16 +454,15 @@ final class ShywareSDKTests: XCTestCase {
         let ballot = try await client.buildBallot(pollId: "p1", choice: "yes", input: .didit(personId: "alice"))
         let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ballot.txJson.utf8)) as? [String: Any])
         let data = try XCTUnwrap(envelope["data"] as? [String: Any])
-        let pqPub = try XCTUnwrap(data["voter_pub_key_pq"] as? String)
-        XCTAssertEqual(pqPub.count, 3904)
-        XCTAssertEqual(attest?["voter_pub_key_pq"] as? String, pqPub)
-        XCTAssertEqual(data["idv_attestation_sig_pq"] as? String, "UFE=")
-        let key = try MLDSA65.PublicKey(rawRepresentation: try XCTUnwrap(Data(hexString: pqPub)))
+        let pub = try XCTUnwrap(data["voter_pub_key"] as? String)
+        XCTAssertEqual(pub.count, 3904)
+        XCTAssertEqual(attest?["voter_pub_key"] as? String, pub)
+        XCTAssertTrue(data.keys.allSatisfy { !$0.hasSuffix("_pq") }, "no hybrid fields")
+        let key = try MLDSA65.PublicKey(rawRepresentation: try XCTUnwrap(Data(hexString: pub)))
         let signed = BallotSigMessage.cast(nonce: try XCTUnwrap(data["submission_nonce"] as? String), pollId: "p1", choices: ["yes"])
-        XCTAssertTrue(key.isValidSignature(try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(data["voter_sig_pq"] as? String))), for: signed))
-        let pqHash = SHA256.hash(data: try XCTUnwrap(Data(hexString: pqPub))).map { String(format: "%02x", $0) }.joined()
-        let message = ["shyware-ballot-key-request-v1", "u1", "d1", try XCTUnwrap(data["voter_pub_key"] as? String), "p1",
-                       try XCTUnwrap(attest?["timestamp"] as? String), "pq:" + pqHash].joined(separator: "\n")
+        XCTAssertTrue(key.isValidSignature(try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(data["voter_sig"] as? String))), for: signed))
+        let message = ["shyware-ballot-key-request-v1", "u1", "d1", pub, "p1",
+                       try XCTUnwrap(attest?["timestamp"] as? String)].joined(separator: "\n")
         let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: Data(repeating: 0, count: 32))).map { String(format: "%02x", $0) }.joined()
         XCTAssertEqual(attest?["mac"] as? String, mac, "the MAC covers the ML-DSA-65 key")
     }

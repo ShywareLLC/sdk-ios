@@ -60,10 +60,10 @@ final class CoverTrafficLiveTests: XCTestCase {
         XCTAssertEqual(slots.count, atStop, "Stopped scheduler emitted another request")
         XCTAssertEqual(failures, authenticated ? 0 : 3)
         for slot in slots {
-            XCTAssertEqual(slot.requestBytes, 32768)
+            XCTAssertEqual(slot.requestBytes, 65536)
             XCTAssertEqual(slot.httpStatus, authenticated ? 200 : 401)
             if authenticated {
-                XCTAssertEqual(slot.responseBytes, 32768)
+                XCTAssertEqual(slot.responseBytes, 65536)
                 XCTAssertTrue(slot.discarded)
             } else {
                 XCTAssertFalse(slot.discarded, "Unauthenticated probe reached dummy processing")

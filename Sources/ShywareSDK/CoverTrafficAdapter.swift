@@ -4,7 +4,7 @@ import Foundation
 /// processing. This does not conceal plaintext from that receiver or hide
 /// authentication headers, response timing, other requests, or app lifecycle.
 public actor CoverTrafficAdapter {
-    public static let envelopeBytes = 32768
+    public static let envelopeBytes = 65536 // core DispatchBytes: an ML-DSA-65 ballot is ~12 KB
     /// Kinds carried by default: a ballot cast and a ballot update. Other
     /// submitters (e.g. authority actions) pass their own; the receiver must
     /// register a handler for each, and discards "dummy".

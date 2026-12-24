@@ -11,9 +11,9 @@ private actor ObservedTransport {
 final class CoverTrafficTests: XCTestCase {
     func testPaddingAndValidation() throws {
         for kind in ["dummy", "cast", "update"] {
-            XCTAssertEqual(try CoverTrafficAdapter.encode(kind: kind, body: Data(#"{"tx":"é"}"#.utf8)).count, 32768)
+            XCTAssertEqual(try CoverTrafficAdapter.encode(kind: kind, body: Data(#"{"tx":"é"}"#.utf8)).count, 65536)
         }
-        XCTAssertThrowsError(try CoverTrafficAdapter.encode(kind: "cast", body: JSONSerialization.data(withJSONObject: ["tx": String(repeating: "x", count: 32768)])))
+        XCTAssertThrowsError(try CoverTrafficAdapter.encode(kind: "cast", body: JSONSerialization.data(withJSONObject: ["tx": String(repeating: "x", count: 65536)])))
         XCTAssertThrowsError(try CoverTrafficAdapter(ratePerMinute: 0) { _ in Data() })
     }
 

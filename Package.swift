@@ -5,8 +5,8 @@ import PackageDescription
 let package = Package(
     name: "ShywareSDK",
     platforms: [
-        .iOS(.v17),
-        .macOS(.v14),
+        .iOS("26.0"), // CryptoKit MLDSA65: ballots and device keys are ML-DSA-65 only
+        .macOS("26.0"),
     ],
     products: [
         .library(name: "ShywareSDK", targets: ["ShywareSDK"]),

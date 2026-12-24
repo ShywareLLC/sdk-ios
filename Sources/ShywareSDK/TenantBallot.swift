@@ -41,15 +41,10 @@ public enum TenantBallot {
 
     private static func hex<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 { bytes.map { String(format: "%02x", $0) }.joined() }
     private static func nonce() -> String { hex((0..<32).map { _ in UInt8.random(in: 0...255) }) }
-    public static func pubHex(_ key: Curve25519.Signing.PrivateKey) -> String { hex(key.publicKey.rawRepresentation) }
+    public static func pubHex(_ key: VoterKey) -> String { hex(key.publicKey.rawRepresentation) }
 
-    /// The ML-DSA-65 key of `key` (hex) for a hybrid enrollment, or nil before iOS 26.
-    public static func pqPublicKeyHex(_ key: Curve25519.Signing.PrivateKey) -> String? { VoterPqKey(ed25519Seed: key.rawRepresentation)?.publicKeyHex }
-
-    // msg: the device message; both keys sign it. A hybrid enrollment (the
-    // enclave bound the key's ML-DSA-65 key) adds voter_pub_key_pq,
-    // voter_sig_pq and idv_attestation_sig_pq.
-    private static func base(pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, beacon: Beacon, msg: Data) throws -> [String: Any] {
+    // msg: the device message the poll key signs.
+    private static func base(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, msg: Data) throws -> [String: Any] {
         let sig = try key.signature(for: msg)
         var d: [String: Any] = [
             "scoping_id": pollId, "voter_pub_key": pubHex(key), "identity_hash": enrollment.identityHash,
@@ -57,16 +52,11 @@ public enum TenantBallot {
             "beacon_block_height": beacon.height, "voter_sig": sig.base64EncodedString(),
         ]
         if let w = enrollment.weight { d["weight"] = w }
-        if let pqSig = enrollment.signaturePqBase64, let pq = VoterPqKey(ed25519Seed: key.rawRepresentation) {
-            d["voter_pub_key_pq"] = pq.publicKeyHex
-            d["voter_sig_pq"] = try pq.signature(for: msg).base64EncodedString()
-            d["idv_attestation_sig_pq"] = pqSig
-        }
         return d
     }
 
     /// A new ballot (type 2).
-    public static func cast(pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String]) throws -> Ballot {
+    public static func cast(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String]) throws -> Ballot {
         guard !choices.isEmpty else { throw EnrollmentRefusal(status: 0, code: nil, message: "choices are required") }
         let n = nonce()
         var d = try base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon,
@@ -76,7 +66,7 @@ public enum TenantBallot {
     }
 
     /// An update (type 6) of oldSubmissionId; empty choices withdraw. recoveryAuthorization: the enclave's identity approval and the RA's co-signature, after an erase.
-    public static func change(pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String],
+    public static func change(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String],
                               oldSubmissionId: String, recoveryAuthorization: [String: Any]? = nil) throws -> Ballot {
         let n = nonce()
         var d = try base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon,
@@ -87,7 +77,7 @@ public enum TenantBallot {
     }
 
     /// The signed body for the server's POST <ledger>/recovery/target.
-    public static func recoveryTargetRequest(tenant: String, pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation,
+    public static func recoveryTargetRequest(tenant: String, pollId: String, key: VoterKey, enrollment: ScopeAttestation,
                                              now: Int64 = Int64(Date().timeIntervalSince1970)) throws -> [String: Any] {
         let sig = try key.signature(for: Data(recoveryTargetMessage(scope: try scope(tenant: tenant, pollId: pollId), identityHash: enrollment.identityHash, timestamp: now).utf8))
         var b: [String: Any] = ["poll_id": pollId, "identity_hash": enrollment.identityHash, "voter_pub_key": pubHex(key),
@@ -98,7 +88,7 @@ public enum TenantBallot {
 
     /// After an erase: changes the person's ballot with this poll's new key (enrollment is the new key's).
     public static func recoverAndChange(org: OrgClient, enclave: TenantEnrollmentClient, ledger: String, tenant: String, device: DiditDevice,
-                                        pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, choices: [String]) async throws -> Ballot {
+                                        pollId: String, key: VoterKey, enrollment: ScopeAttestation, choices: [String]) async throws -> Ballot {
         let target = try await org.recoveryTarget(try recoveryTargetRequest(tenant: tenant, pollId: pollId, key: key, enrollment: enrollment))
         guard let old = target["old_submission_id"] as? String else { throw EnrollmentRefusal(status: 0, code: "no_ballot", message: "No ballot of yours to change on this proposal") }
         let draft = try change(pollId: pollId, key: key, enrollment: enrollment, beacon: try await org.beacon(), choices: choices, oldSubmissionId: old)
@@ -110,8 +100,6 @@ public enum TenantBallot {
         var auth = approval
         let co = try await org.cosignRecovery(approval)
         auth["reconciliation_signature"] = co["reconciliation_signature"]
-        // The RA's ML-DSA-65 signature, when its manifest names a partner.
-        if let pq = co["reconciliation_signature_pq"] { auth["reconciliation_signature_pq"] = pq }
         d["recovery_authorization"] = auth
         let envelope: [String: Any] = ["type": 6, "data": d]
         _ = try await org.submitBallot(envelope)

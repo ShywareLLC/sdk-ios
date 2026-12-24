@@ -15,10 +15,10 @@ final class VoteShareGrantTests: XCTestCase {
     }
 
     func testADeviceSignatureVerifiesWithItsPublicKey() throws {
-        let key = Curve25519.Signing.PrivateKey()
+        let key = VoterKey()
         let message = Data("shyware-vote-share-grant-v1\nx".utf8)
         let signature = try key.signature(for: message)
-        XCTAssertEqual(signature.count, 64, "the server expects a 64-byte Ed25519 signature")
+        XCTAssertEqual(signature.count, 3309, "the server expects a 3309-byte ML-DSA-65 signature")
         XCTAssertTrue(key.publicKey.isValidSignature(signature, for: message))
     }
 

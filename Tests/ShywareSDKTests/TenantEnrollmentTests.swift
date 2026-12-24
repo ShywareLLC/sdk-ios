@@ -8,24 +8,16 @@ final class TenantEnrollmentTests: XCTestCase {
     /// Same bytes as the web SDK's deviceProof (expected value computed with Node's crypto).
     func testDeviceProofMatchesTheWebSDK() throws {
         let now = ISO8601DateFormatter.withFractions.date(from: "2026-12-20T18:00:00.000Z")!
-        let proof = try TenantEnrollment.deviceProof(device: device, devicePubHex: String(repeating: "aa", count: 32), scope: "bigglom/recovery/holder", now: now)
+        let proof = try TenantEnrollment.deviceProof(device: device, devicePubHex: String(repeating: "aa", count: 1952), scope: "bigglom/recovery/holder", now: now)
         XCTAssertEqual(proof["timestamp"], "2026-12-20T18:00:00.000Z")
-        XCTAssertEqual(proof["mac"], "7106c7cf831457e3eac721d01150a75b3e9d99aa9e0b8ddc75c5a50e5b9974ea")
+        XCTAssertEqual(proof["mac"], "3b428426a56e87946801923f444b3014b85a2a50be848ecace6eaff48aed3b28")
         XCTAssertEqual(proof["user_id"], "bigglom:u1")
         XCTAssertEqual(proof["identity_key"], String(repeating: "22", count: 32))
     }
 
-    /// A hybrid key: the MAC covers the ML-DSA-65 public key's hash (vector from the enclave's own code).
-    func testHybridDeviceProofCoversThePqKeyHash() throws {
-        let now = ISO8601DateFormatter.withFractions.date(from: "2026-12-22T00:00:00.000Z")!
-        let proof = try TenantEnrollment.deviceProof(device: device, devicePubHex: String(repeating: "aa", count: 32), scope: "bigglom/voting/p1", now: now,
-                                                     devicePqPubHex: String(repeating: "ab", count: 1952))
-        XCTAssertEqual(proof["mac"], "826f953ac163aced4730c5c3a801ddde8fd29724b95fa1d2b0bbb84976d3a444")
-    }
-
-    func testNewDeviceKeyIsEd25519WithHexPublicKey() throws {
+    func testNewDeviceKeyIsMlDsa65WithHexPublicKey() throws {
         let (key, pubHex) = TenantEnrollment.newDeviceKey()
-        XCTAssertEqual(pubHex.count, 64)
+        XCTAssertEqual(pubHex.count, 3904)
         let sig = try key.signature(for: Data("m".utf8))
         XCTAssertTrue(key.publicKey.isValidSignature(sig, for: Data("m".utf8)))
     }

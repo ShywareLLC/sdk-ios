@@ -6,8 +6,8 @@ import Security
 //
 // Talks to the independent OCI AMD SEV-SNP confidential-computing attestation
 // service ("the enclave") that replaces the previous trust model where the
-// backend/operator held the Didit-attesting Ed25519 private key directly.
-// The enclave generates and retains its own Ed25519 signing keypair on first
+// backend/operator held the Didit-attesting private key directly.
+// The enclave generates and retains its own ML-DSA-65 signing key on first
 // boot — nothing outside the enclave ever holds the private key — and
 // independently re-verifies the Didit session against Didit's real session
 // API before signing, rather than trusting the caller's claim that the
@@ -36,11 +36,8 @@ public struct EnclaveAttestationResponse: Decodable, Sendable {
     public let voterPubKey: String
     public let pollId: String
     public let sessionId: String
-    /// The enclave's ML-DSA-65 binding of a hybrid key (base64), when one was sent.
-    public let idvAttestationSigPq: String?
 
     enum CodingKeys: String, CodingKey {
-        case idvAttestationSigPq = "idv_attestation_sig_pq"
         case idvAttestationSigHex = "idv_attestation_sig"
         case identityHash = "identity_hash"
         case voterPubKey = "voter_pub_key"
@@ -133,7 +130,7 @@ public actor EnclaveAttestationClient {
     /// enclave stored encrypted at enrollment. The enclave computes the same
     /// `identity_hash` as before and signs what the chain verifies.
     ///
-    /// - Returns: the raw Ed25519 signature bytes for `idv_attestation_sig`,
+    /// - Returns: the raw ML-DSA-65 signature bytes for `idv_attestation_sig`,
     ///   and the enclave's `identity_hash` (hex) for the same transaction.
     public func attest(userId: String, deviceId: String, secretHex: String, identityKeyHex: String,
                        voterPubKeyHex: String, pollId: String) async throws -> (signature: Data, identityHash: String) {
@@ -142,34 +139,26 @@ public actor EnclaveAttestationClient {
         return (a.signature, a.identityHash)
     }
 
-    /// `attest` for a key that may be hybrid: with `voterPubKeyPqHex` (its
-    /// ML-DSA-65 public key) the MAC also covers that key's SHA-256, so it can't be
-    /// swapped on the way in, and the enclave answers `signaturePq`, its own
-    /// ML-DSA-65 binding of both keys.
+    /// `attest` on a ledger: a tenant scope ("<tenant>/voting/<poll>") names its ledger at the enclave.
     public func attestKey(userId: String, deviceId: String, secretHex: String, identityKeyHex: String,
-                          voterPubKeyHex: String, pollId: String, voterPubKeyPqHex: String? = nil,
-                          ledger: String? = nil) async throws -> (signature: Data, identityHash: String, signaturePq: String?) {
+                          voterPubKeyHex: String, pollId: String,
+                          ledger: String? = nil) async throws -> (signature: Data, identityHash: String) {
         guard let secret = Data(hexString: secretHex) else { throw EnclaveAttestationError.invalidSignatureHex }
         let timestamp = ISO8601DateFormatter().string(from: Date())
-        var fields = ["shyware-ballot-key-request-v1", userId, deviceId, voterPubKeyHex, pollId, timestamp]
-        if let voterPubKeyPqHex {
-            guard let raw = Data(hexString: voterPubKeyPqHex) else { throw EnclaveAttestationError.invalidSignatureHex }
-            fields.append("pq:" + SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined())
-        }
+        let fields = ["shyware-ballot-key-request-v1", userId, deviceId, voterPubKeyHex, pollId, timestamp]
         let mac = HMAC<SHA256>.authenticationCode(for: Data(fields.joined(separator: "\n").utf8), using: SymmetricKey(data: secret))
             .map { String(format: "%02x", $0) }.joined()
         var body: [String: String] = [
             "user_id": userId, "device_id": deviceId, "voter_pub_key": voterPubKeyHex, "poll_id": pollId,
             "timestamp": timestamp, "mac": mac, "identity_key": identityKeyHex,
         ]
-        if let voterPubKeyPqHex { body["voter_pub_key_pq"] = voterPubKeyPqHex }
         // A tenant scope ("<tenant>/voting/<poll>") names its ledger at the enclave.
         if let ledger { body["ledger"] = ledger }
         let decoded: EnclaveAttestationResponse = try await postJSON("/attest", body)
         guard let sigBytes = Data(hexString: decoded.idvAttestationSigHex) else {
             throw EnclaveAttestationError.invalidSignatureHex
         }
-        return (sigBytes, decoded.identityHash, decoded.idvAttestationSigPq)
+        return (sigBytes, decoded.identityHash)
     }
 
     /// Requests an "I voted" stamp (`POST /participation-stamp`): the enclave

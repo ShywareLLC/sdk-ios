@@ -90,12 +90,12 @@ public class KeychainReceiptStore {
     }
 }
 
-/// Stores one Ed25519 per-poll voter keypair per poll_id in the iOS Keychain,
+/// Stores one ML-DSA-65 per-poll voter key (its 32-byte seed) per poll_id in the iOS Keychain,
 /// same accessibility/service-naming pattern as KeychainReceiptStore above
 /// (device-bound, survives app reinstall).
 ///
 /// This exists because VotingClient.buildBallot previously generated a fresh
-/// Curve25519.Signing.PrivateKey() on every single call, with no persistence
+/// VoterKey() on every single call, with no persistence
 /// at all. That meant any retry after a transient failure (a network blip,
 /// an unrelated downstream error, even just the user tapping twice) looked
 /// like a *different* voter to the IDV attestation enclave's one-time-use-
@@ -116,17 +116,17 @@ public class KeychainVoterKeyStore {
     /// Returns the existing per-poll keypair if one was already generated
     /// for this poll, or generates, persists, and returns a new one.
     /// Callers should always go through this rather than constructing their
-    /// own Curve25519.Signing.PrivateKey() directly for a per-poll ballot.
-    public func keypair(forPollId pollId: String) throws -> Curve25519.Signing.PrivateKey {
+    /// own VoterKey() directly for a per-poll ballot.
+    public func keypair(forPollId pollId: String) throws -> VoterKey {
         if let existing = try existingKey(forPollId: pollId) {
             return existing
         }
-        let fresh = Curve25519.Signing.PrivateKey()
+        let fresh = VoterKey()
         try save(fresh, pollId: pollId)
         return fresh
     }
 
-    private func save(_ key: Curve25519.Signing.PrivateKey, pollId: String) throws {
+    private func save(_ key: VoterKey, pollId: String) throws {
         let data = key.rawRepresentation
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
@@ -142,7 +142,7 @@ public class KeychainVoterKeyStore {
         }
     }
 
-    public func existingKey(forPollId pollId: String) throws -> Curve25519.Signing.PrivateKey? {
+    public func existingKey(forPollId pollId: String) throws -> VoterKey? {
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
@@ -155,7 +155,7 @@ public class KeychainVoterKeyStore {
         guard status == errSecSuccess, let data = result as? Data else {
             return nil
         }
-        return try Curve25519.Signing.PrivateKey(rawRepresentation: data)
+        return try VoterKey(rawRepresentation: data)
     }
 
     /// Raw bytes kept under this store's service (device-bound, this device only).
@@ -231,7 +231,7 @@ public class KeychainVoterKeyStore {
     }
 
     /// Keeps a key made in memory (the read cache turned on mid-session).
-    public func store(_ key: Curve25519.Signing.PrivateKey, forPollId pollId: String) throws {
+    public func store(_ key: VoterKey, forPollId pollId: String) throws {
         try save(key, pollId: pollId)
     }
 
