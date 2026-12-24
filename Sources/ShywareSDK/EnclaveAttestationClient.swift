@@ -143,7 +143,7 @@ public actor EnclaveAttestationClient {
     }
 
     /// `attest` for a key that may be hybrid: with `voterPubKeyPqHex` (its
-    /// ML-DSA-65 half) the MAC also covers that key's SHA-256, so it can't be
+    /// ML-DSA-65 public key) the MAC also covers that key's SHA-256, so it can't be
     /// swapped on the way in, and the enclave answers `signaturePq`, its own
     /// ML-DSA-65 binding of both keys.
     public func attestKey(userId: String, deviceId: String, secretHex: String, identityKeyHex: String,

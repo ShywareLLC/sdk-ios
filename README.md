@@ -299,7 +299,7 @@ SDK's `orgRoles`, `tenantGovernance` and `twoListRoutes` core `voting`): fetch a
 poll's key with `awaitPresentation(…, grant:)` (the weight comes back in `ScopeAttestation.weight`),
 then `TenantBallot.cast` / `change` and `OrgClient.submitBallot`. Keep the poll's key in
 `KeychainVoterKeyStore`. After an erase, `TenantBallot.recoverAndChange` changes the earlier ballot:
-the enclave signs the identity half (`authorizeRecovery`), the tenant's RA the other.
+the enclave gives its identity approval (`authorizeRecovery`) and the tenant's RA its reconciliation co-signature.
 
 
 ## Post-quantum Oblivious HTTP (0.3.23)

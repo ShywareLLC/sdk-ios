@@ -1,11 +1,11 @@
 import CryptoKit
 import Foundation
 
-/// The ML-DSA-65 (FIPS 204) half of a hybrid voter key. Its seed is
+/// The ML-DSA-65 (FIPS 204) key of a hybrid voter key. Its seed is
 /// HKDF-SHA256(Ed25519 seed, info "shyware-voter-mldsa65-v1"), the same on
 /// web and Android. A quantum adversary holding the Ed25519 public key
 /// recovers its secret scalar (SHA-512 of the seed), never the seed, so this
-/// half stays out of reach. Nothing extra is stored. CryptoKit's ML-DSA
+/// key stays out of reach. Nothing extra is stored. CryptoKit's ML-DSA
 /// needs iOS 26 / macOS 26: earlier systems sign with Ed25519 alone.
 struct VoterPqKey {
     static let seedInfo = "shyware-voter-mldsa65-v1"
@@ -22,6 +22,6 @@ struct VoterPqKey {
         sign = { try key.signature(for: $0) }
     }
 
-    /// Pure ML-DSA-65, empty context, over the same bytes the Ed25519 half signs.
+    /// Pure ML-DSA-65, empty context, over the same bytes the Ed25519 key signs.
     func signature(for message: Data) throws -> Data { try sign(message) }
 }

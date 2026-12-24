@@ -43,7 +43,7 @@ public struct ScopeAttestation: Sendable, Equatable {
     public let signedScope: String?
     /// On a weighted poll, the weight the enrollment binds (from the tenant's grant).
     public var weight: Int? = nil
-    /// idv_attestation_sig_pq (base64), when the enclave bound a hybrid key's ML-DSA-65 half.
+    /// idv_attestation_sig_pq (base64), when the enclave bound a hybrid pair's ML-DSA-65 public key.
     public var signaturePqBase64: String? = nil
     /// Base64, as the chain takes it.
     public var signatureBase64: String { (Data(hexString: signatureHex) ?? Data()).base64EncodedString() }
@@ -65,7 +65,7 @@ public enum TenantEnrollment {
 
     /// The device's proof for one request: an HMAC with its credential over the
     /// key and scope (`shyware-ballot-key-request-v1`), fresh at the enclave.
-    /// `devicePqPubHex`: a hybrid key's ML-DSA-65 half (hex); the MAC then covers its SHA-256 too.
+    /// `devicePqPubHex`: a hybrid pair's ML-DSA-65 public key (hex); the MAC then covers its SHA-256 too.
     public static func deviceProof(device: DiditDevice, devicePubHex: String, scope: String, now: Date = Date(), devicePqPubHex: String? = nil) throws -> [String: String] {
         guard let secret = Data(hexString: device.secretHex) else { throw EnclaveAttestationError.invalidSignatureHex }
         let timestamp = ISO8601DateFormatter.withFractions.string(from: now)
@@ -80,7 +80,7 @@ public enum TenantEnrollment {
         return ["user_id": device.userId, "device_id": device.deviceId, "timestamp": timestamp, "mac": mac, "identity_key": device.identityKeyHex]
     }
 
-    /// A fresh Ed25519 device key and its public half (hex), for one scope.
+    /// A fresh Ed25519 device key and its public key (hex), for one scope.
     public static func newDeviceKey() -> (key: Curve25519.Signing.PrivateKey, pubHex: String) {
         let key = Curve25519.Signing.PrivateKey()
         return (key, key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined())
@@ -181,7 +181,7 @@ public actor TenantEnrollmentClient {
         return out
     }
 
-    /// The enclave's identity half of a recovery update after an erase
+    /// The enclave's identity approval of a recovery update after an erase
     /// (/recovery/tenant/authorize), proven with the Didit device credential for
     /// the new key. Returns {payload, identity_signature}.
     public func authorizeRecovery(ledger: String, tenant: String, device: DiditDevice, data: [String: Any]) async throws -> [String: Any] {

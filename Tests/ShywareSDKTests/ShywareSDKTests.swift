@@ -416,7 +416,7 @@ final class ShywareSDKTests: XCTestCase {
     }
 
     // Hybrid voter keys: the same ML-DSA-65 key as web and Android from the
-    // same Ed25519 seed, and a cast carries both halves.
+    // same Ed25519 seed, and a cast carries both signatures.
     func testHybridVoterKeyMatchesTheOtherPlatformsAndSignsTheCast() async throws {
         guard #available(iOS 26.0, macOS 26.0, *) else { throw XCTSkip("CryptoKit ML-DSA needs iOS 26 / macOS 26") }
         let vector = try XCTUnwrap(VoterPqKey(ed25519Seed: Data(repeating: 7, count: 32)))

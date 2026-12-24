@@ -15,7 +15,7 @@ final class TenantEnrollmentTests: XCTestCase {
         XCTAssertEqual(proof["identity_key"], String(repeating: "22", count: 32))
     }
 
-    /// A hybrid key: the MAC covers the ML-DSA-65 half's hash (vector from the enclave's own code).
+    /// A hybrid key: the MAC covers the ML-DSA-65 public key's hash (vector from the enclave's own code).
     func testHybridDeviceProofCoversThePqKeyHash() throws {
         let now = ISO8601DateFormatter.withFractions.date(from: "2026-12-22T00:00:00.000Z")!
         let proof = try TenantEnrollment.deviceProof(device: device, devicePubHex: String(repeating: "aa", count: 32), scope: "bigglom/voting/p1", now: now,

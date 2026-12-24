@@ -14,8 +14,8 @@ import Foundation
 //      queues the envelope; only the admission gate publishes it.
 //
 // Keep each poll's key: it owns the ballot. After an erase the ballot stays
-// counted; recoverAndChange changes it with a new key, the enclave signing the
-// identity half and the tenant's reconciling authority the other.
+// counted; recoverAndChange changes it with a new key, the enclave giving its
+// identity approval and the tenant's reconciling authority its co-signature.
 
 public enum TenantBallot {
     public struct Beacon: Sendable { public let hash: String; public let height: Int64
@@ -43,11 +43,11 @@ public enum TenantBallot {
     private static func nonce() -> String { hex((0..<32).map { _ in UInt8.random(in: 0...255) }) }
     public static func pubHex(_ key: Curve25519.Signing.PrivateKey) -> String { hex(key.publicKey.rawRepresentation) }
 
-    /// The ML-DSA-65 half of `key` (hex) for a hybrid enrollment, or nil before iOS 26.
+    /// The ML-DSA-65 key of `key` (hex) for a hybrid enrollment, or nil before iOS 26.
     public static func pqPublicKeyHex(_ key: Curve25519.Signing.PrivateKey) -> String? { VoterPqKey(ed25519Seed: key.rawRepresentation)?.publicKeyHex }
 
-    // msg: the device message; both halves sign it. A hybrid enrollment (the
-    // enclave bound the key's ML-DSA-65 half) adds voter_pub_key_pq,
+    // msg: the device message; both keys sign it. A hybrid enrollment (the
+    // enclave bound the key's ML-DSA-65 key) adds voter_pub_key_pq,
     // voter_sig_pq and idv_attestation_sig_pq.
     private static func base(pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, beacon: Beacon, msg: Data) throws -> [String: Any] {
         let sig = try key.signature(for: msg)
@@ -75,7 +75,7 @@ public enum TenantBallot {
         return Ballot(envelope: ["type": 2, "data": d], submissionId: submissionId(beaconHashHex: beacon.hash.lowercased(), nonceHex: n))
     }
 
-    /// An update (type 6) of oldSubmissionId; empty choices withdraw. recoveryAuthorization: both halves, after an erase.
+    /// An update (type 6) of oldSubmissionId; empty choices withdraw. recoveryAuthorization: the enclave's identity approval and the RA's co-signature, after an erase.
     public static func change(pollId: String, key: Curve25519.Signing.PrivateKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String],
                               oldSubmissionId: String, recoveryAuthorization: [String: Any]? = nil) throws -> Ballot {
         let n = nonce()
@@ -110,7 +110,7 @@ public enum TenantBallot {
         var auth = approval
         let co = try await org.cosignRecovery(approval)
         auth["reconciliation_signature"] = co["reconciliation_signature"]
-        // The RA's ML-DSA-65 half, when its manifest names a partner.
+        // The RA's ML-DSA-65 signature, when its manifest names a partner.
         if let pq = co["reconciliation_signature_pq"] { auth["reconciliation_signature_pq"] = pq }
         d["recovery_authorization"] = auth
         let envelope: [String: Any] = ["type": 6, "data": d]
