@@ -1,0 +1,143 @@
+import Foundation
+import CryptoKit
+#if canImport(MachO)
+import MachO
+#endif
+
+/// The app's own tripwire: signs of careless tampering, sent to the relay under
+/// an App Attest assertion (POST /attest/integrity), where any signal, or a
+/// code hash a supermajority of other phones on the same build don't share,
+/// blocks this device's key. A blocked key's votes count write-only and its
+/// claims (such as a device age signal) are ignored.
+///
+/// A hooked app can lie here: this catches tweaks that don't bother hiding,
+/// not a careful attacker. The relay's memory of the key (assertion counter,
+/// accounts per key) and a Didit scan do the rest.
+public struct DeviceIntegrityReport: Codable, Equatable, Sendable {
+    public var build: String
+    public var textHash: String
+    public var signals: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case build, textHash = "text_hash", signals
+    }
+}
+
+public enum DeviceIntegrity {
+    /// Libraries tweak loaders and instrumentation inject into apps.
+    static let injectedLibraries = [
+        "mobilesubstrate", "substrateloader", "substrateinserter", "libsubstrate", "substitute",
+        "libhooker", "ellekit", "tweakinject", "frida", "cycript", "sslkillswitch", "libcycript",
+    ]
+    /// Files and directories that only exist on a jailbroken system.
+    static let jailbreakPaths = [
+        "/Applications/Cydia.app", "/Applications/Sileo.app", "/Applications/Zebra.app",
+        "/var/jb", "/var/binpack", "/Library/MobileSubstrate/MobileSubstrate.dylib",
+        "/usr/sbin/frida-server", "/usr/lib/libsubstitute.dylib", "/etc/apt", "/private/var/lib/apt",
+    ]
+
+    /// Runs every check. On the simulator and in debug builds there is nothing
+    /// to report (no App Attest, and a local build has no published twin).
+    public static func assess(bundle: Bundle = .main) -> DeviceIntegrityReport {
+        let build = "\(bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")"
+            + "(\(bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"))"
+        #if targetEnvironment(simulator) || DEBUG
+        return DeviceIntegrityReport(build: build, textHash: "", signals: [])
+        #else
+        return DeviceIntegrityReport(build: build, textHash: mainTextHash() ?? "", signals: signals())
+        #endif
+    }
+
+    static func signals(fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+                        loadedImages: () -> [String] = loadedImageNames,
+                        environment: [String: String] = ProcessInfo.processInfo.environment,
+                        sandboxWritable: () -> Bool = canWriteOutsideSandbox) -> [String] {
+        var found: [String] = []
+        for image in loadedImages() {
+            let name = (image as NSString).lastPathComponent.lowercased()
+            if let match = injectedLibraries.first(where: { name.contains($0) }) {
+                found.append("dylib:\(match)")
+            }
+        }
+        for path in jailbreakPaths where fileExists(path) {
+            found.append("file:\(path)")
+        }
+        if environment["DYLD_INSERT_LIBRARIES"] != nil {
+            found.append("env:dyld_insert_libraries")
+        }
+        if sandboxWritable() {
+            found.append("sandbox:writable")
+        }
+        return Array(Set(found)).sorted()
+    }
+
+    static func loadedImageNames() -> [String] {
+        #if canImport(MachO)
+        return (0..<_dyld_image_count()).compactMap { _dyld_get_image_name($0).map { String(cString: $0) } }
+        #else
+        return []
+        #endif
+    }
+
+    static func canWriteOutsideSandbox() -> Bool {
+        let path = "/private/shyware-integrity-\(UUID().uuidString)"
+        guard (try? Data().write(to: URL(fileURLWithPath: path))) != nil else { return false }
+        try? FileManager.default.removeItem(atPath: path)
+        return true
+    }
+
+    /// SHA-256 of the main executable's __TEXT segment as mapped in memory.
+    /// Every genuine copy of one build has the same bytes there (they are
+    /// position-independent and never written); an inline hook patches them.
+    static func mainTextHash() -> String? {
+        #if canImport(MachO)
+        guard let header = _dyld_get_image_header(0) else { return nil }
+        guard header.pointee.magic == MH_MAGIC_64 else { return nil }
+        var command = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
+        for _ in 0..<header.pointee.ncmds {
+            let load = command.assumingMemoryBound(to: load_command.self).pointee
+            if load.cmd == LC_SEGMENT_64 {
+                let segment = command.assumingMemoryBound(to: segment_command_64.self).pointee
+                let name = withUnsafeBytes(of: segment.segname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+                if name == "__TEXT" {
+                    let bytes = UnsafeRawBufferPointer(start: UnsafeRawPointer(header), count: Int(segment.vmsize))
+                    return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                }
+            }
+            command = command.advanced(by: Int(load.cmdsize))
+        }
+        return nil
+        #else
+        return nil
+        #endif
+    }
+}
+
+extension AppAttestProvider {
+    /// Sends `report` to the relay's POST /attest/integrity under an assertion
+    /// covering its exact bytes. Returns whether the relay now holds this
+    /// device's key as blocked. Throws only when the report couldn't be sent.
+    @discardableResult
+    public func reportIntegrity(_ report: DeviceIntegrityReport = DeviceIntegrity.assess(),
+                                relay: URL, idToken: String,
+                                session: URLSession = .shared) async throws -> Bool {
+        try await attestKey()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let body = try encoder.encode(report)
+        let token = try await attestToken(requestData: body)
+        var request = URLRequest(url: relay.appendingPathComponent("attest/integrity"))
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("ios", forHTTPHeaderField: "X-Attest-Platform")
+        request.setValue(String(decoding: token, as: UTF8.self), forHTTPHeaderField: "X-Attest-Token")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw ShywareError.apiError("The device integrity report was not accepted.")
+        }
+        let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return answer?["blocked"] as? Bool ?? false
+    }
+}

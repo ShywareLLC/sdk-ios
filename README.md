@@ -340,3 +340,16 @@ in software, as with CryptoKit's seed representation.
 
 Below 26, Oblivious HTTP still falls back to DHKEM(X25519): signatures are
 post-quantum on every supported iOS, transport sealing only from 26.
+
+## Device integrity tripwire (0.3.34)
+
+`DeviceIntegrity.assess()` gathers signs of careless tampering (injected tweak
+libraries, jailbreak files, `DYLD_INSERT_LIBRARIES`, a writable path outside the
+sandbox) and the SHA-256 of the main executable's `__TEXT` as mapped in memory.
+`AppAttestProvider.reportIntegrity(relay:idToken:)` sends it to the relay's
+`POST /attest/integrity` under an assertion covering its bytes. The relay blocks
+the key on any signal, or on a code hash a supermajority of other keys on the
+same build don't share. A blocked key's votes count write-only and its claims
+are ignored. A hooked app can lie in this report: it catches tweaks that don't
+hide. The relay's memory of each key (assertion counter, accounts per key) and a
+Didit scan cover the rest. Simulator and debug builds send no signals or hash.
