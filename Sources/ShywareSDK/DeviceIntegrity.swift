@@ -140,4 +140,47 @@ extension AppAttestProvider {
         let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         return answer?["blocked"] as? Bool ?? false
     }
+
+    /// Starts clearing this phone's blocked key: a fresh Didit scan matched
+    /// against the account's enrollment portrait (relay POST /attest/clear/start,
+    /// enclave /recovery/device/start). Open the returned URL, then call
+    /// `completeDeviceClear`. Normal phones never need this; only a key the
+    /// relay blocked (`reportIntegrity` returned true) does.
+    public func startDeviceClear(enrollmentSessionId: String, relay: URL, idToken: String,
+                                 session: URLSession = .shared) async throws -> VoteRecoverySession {
+        let data = try await signedRelayPost("attest/clear/start", body: ["enrollment_session_id": enrollmentSessionId],
+                                             relay: relay, idToken: idToken, session: session)
+        return try JSONDecoder().decode(VoteRecoverySession.self, from: data)
+    }
+
+    /// Finishes the clear once the scan is done. Returns true when the relay
+    /// cleared the key: reads, changes and recovery work on this phone again.
+    @discardableResult
+    public func completeDeviceClear(sessionId: String, enrollmentSessionId: String, relay: URL, idToken: String,
+                                    session: URLSession = .shared) async throws -> Bool {
+        let data = try await signedRelayPost("attest/clear", body: ["session_id": sessionId, "enrollment_session_id": enrollmentSessionId],
+                                             relay: relay, idToken: idToken, session: session)
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["cleared"] as? Bool ?? false
+    }
+
+    private func signedRelayPost(_ path: String, body: [String: String], relay: URL, idToken: String,
+                                 session: URLSession) async throws -> Data {
+        try await attestKey()
+        let bytes = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
+        let token = try await attestToken(requestData: bytes)
+        var request = URLRequest(url: relay.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.httpBody = bytes
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("ios", forHTTPHeaderField: "X-Attest-Platform")
+        request.setValue(String(decoding: token, as: UTF8.self), forHTTPHeaderField: "X-Attest-Token")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ShywareError.apiError("No response from the relay.") }
+        guard (200..<300).contains(http.statusCode) else {
+            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw ShywareError.apiError(message ?? "The relay refused this request (\(http.statusCode)).")
+        }
+        return data
+    }
 }

@@ -353,3 +353,7 @@ same build don't share. A blocked key's votes count write-only and its claims
 are ignored. A hooked app can lie in this report: it catches tweaks that don't
 hide. The relay's memory of each key (assertion counter, accounts per key) and a
 Didit scan cover the rest. Simulator and debug builds send no signals or hash.
+A blocked phone clears its own key with a fresh Didit scan matched to the
+account's enrollment portrait: `startDeviceClear(enrollmentSessionId:relay:idToken:)`,
+open the returned URL, then `completeDeviceClear(sessionId:...)`. The cleared key
+is then exempt from the tripwire; normal phones never scan to read.
