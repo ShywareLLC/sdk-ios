@@ -325,3 +325,18 @@ and `VotingClient.approveWebSession(browserKey:)` takes either: given a
 commitment it fetches the key, checks it, and seals the credential with HPKE
 X-Wing / AES-256-GCM (`BrowserDelegation.sealV2`, iOS 26 and later). On older
 iOS the approval still goes through, and the browser verifies on its own.
+
+## ML-DSA-65 below iOS 26 (0.3.33)
+
+Ballot and device keys (`VoterKey`) are ML-DSA-65 only. On iOS 26 / macOS 26
+and later they use CryptoKit's `MLDSA65`; on iOS 17–25 and macOS 14–25 they use
+the same `@noble/post-quantum` code as the web SDK, bundled
+(`Resources/mldsa/noble-mldsa65.js`, rebuilt with `scripts/mldsa-js/build.sh`)
+and run in JavaScriptCore, which every iOS ships: no web view, no network.
+Randomness comes from `SecRandomCopyBytes`. Both engines give the same key from
+the same 32-byte seed (the cross-platform vector) and verify each other's
+signatures. The key is kept as its seed either way (`KeychainVoterKeyStore`),
+in software, as with CryptoKit's seed representation.
+
+Below 26, Oblivious HTTP still falls back to DHKEM(X25519): signatures are
+post-quantum on every supported iOS, transport sealing only from 26.

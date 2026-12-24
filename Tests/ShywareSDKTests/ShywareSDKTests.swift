@@ -458,7 +458,7 @@ final class ShywareSDKTests: XCTestCase {
         XCTAssertEqual(pub.count, 3904)
         XCTAssertEqual(attest?["voter_pub_key"] as? String, pub)
         XCTAssertTrue(data.keys.allSatisfy { !$0.hasSuffix("_pq") }, "no hybrid fields")
-        let key = try MLDSA65.PublicKey(rawRepresentation: try XCTUnwrap(Data(hexString: pub)))
+        let key = try VoterKey.PublicKey(rawRepresentation: try XCTUnwrap(Data(hexString: pub)))
         let signed = BallotSigMessage.cast(nonce: try XCTUnwrap(data["submission_nonce"] as? String), pollId: "p1", choices: ["yes"])
         XCTAssertTrue(key.isValidSignature(try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(data["voter_sig"] as? String))), for: signed))
         let message = ["shyware-ballot-key-request-v1", "u1", "d1", pub, "p1",

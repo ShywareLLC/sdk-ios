@@ -5,8 +5,10 @@ import PackageDescription
 let package = Package(
     name: "ShywareSDK",
     platforms: [
-        .iOS("26.0"), // CryptoKit MLDSA65: ballots and device keys are ML-DSA-65 only
-        .macOS("26.0"),
+        // Ballots and device keys are ML-DSA-65 only: CryptoKit MLDSA65 on 26+,
+        // the bundled JavaScriptCore engine (Resources/mldsa) below it.
+        .iOS(.v17),
+        .macOS(.v14),
     ],
     products: [
         .library(name: "ShywareSDK", targets: ["ShywareSDK"]),
@@ -24,7 +26,10 @@ let package = Package(
                 // ShywareLLC/core/cmd/zk-prover-wasi/main.go's doc comment).
                 // .copy, not .process: these are consumed as literal files by
                 // WKWebView.loadFileURL, not compiled as app resources.
-                .copy("Resources/zkweb")
+                .copy("Resources/zkweb"),
+                // noble-mldsa65.js (scripts/mldsa-js/build.sh): VoterKey's
+                // ML-DSA-65 engine below iOS/macOS 26, run in JavaScriptCore.
+                .copy("Resources/mldsa")
             ]
         ),
         .target(

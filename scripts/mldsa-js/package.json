@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "description": "Builds Sources/ShywareSDK/Resources/mldsa/noble-mldsa65.js (scripts/mldsa-js/build.sh)",
+  "dependencies": { "@noble/post-quantum": "0.8.1" },
+  "devDependencies": { "esbuild": "0.25.12" }
+}
