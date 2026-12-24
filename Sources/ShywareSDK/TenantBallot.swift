@@ -108,7 +108,10 @@ public enum TenantBallot {
             "new_submission_nonce": d["new_submission_nonce"] as! String, "new_choices": choices,
         ])
         var auth = approval
-        auth["reconciliation_signature"] = (try await org.cosignRecovery(approval))["reconciliation_signature"]
+        let co = try await org.cosignRecovery(approval)
+        auth["reconciliation_signature"] = co["reconciliation_signature"]
+        // The RA's ML-DSA-65 half, when its manifest names a partner.
+        if let pq = co["reconciliation_signature_pq"] { auth["reconciliation_signature_pq"] = pq }
         d["recovery_authorization"] = auth
         let envelope: [String: Any] = ["type": 6, "data": d]
         _ = try await org.submitBallot(envelope)
