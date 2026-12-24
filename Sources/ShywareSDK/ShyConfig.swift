@@ -308,6 +308,11 @@ public struct DeploymentConfig: Codable, Sendable {
     public let postureEndpoint: String?
     /// Whether users are permitted to override posture locally (privacy mode toggle).
     public let allowUserPostureOverride: Bool
+    /// "shared": this deployment is a tenant on a shared ledger (`ShyConfig.ledgerTenant()`).
+    public let ledgerTenancy: String?
+    public let deploymentTier: String?
+    /// The shared ledger's name at the enclave, when not the community tier's ("community").
+    public let ledgerName: String?
     enum CodingKeys: String, CodingKey {
         case submissionDispatch = "submission_dispatch"
         case coverTrafficRate = "cover_traffic_rate"
@@ -315,13 +320,18 @@ public struct DeploymentConfig: Codable, Sendable {
         case runtimeFallbacks = "runtime_fallbacks"
         case postureEndpoint = "posture_endpoint"
         case allowUserPostureOverride = "allow_user_posture_override"
+        case ledgerTenancy = "ledger_tenancy"
+        case deploymentTier = "deployment_tier"
+        case ledgerName = "ledger_name"
     }
     public init(defaultPosture: String = "recoverable", runtimeFallbacks: RuntimeFallbacks = .none(),
                 postureEndpoint: String? = nil, allowUserPostureOverride: Bool = false,
-                submissionDispatch: String? = nil, coverTrafficRate: Double? = nil) {
+                submissionDispatch: String? = nil, coverTrafficRate: Double? = nil,
+                ledgerTenancy: String? = nil, deploymentTier: String? = nil, ledgerName: String? = nil) {
         self.submissionDispatch = submissionDispatch; self.coverTrafficRate = coverTrafficRate
         self.defaultPosture = defaultPosture; self.runtimeFallbacks = runtimeFallbacks
         self.postureEndpoint = postureEndpoint; self.allowUserPostureOverride = allowUserPostureOverride
+        self.ledgerTenancy = ledgerTenancy; self.deploymentTier = deploymentTier; self.ledgerName = ledgerName
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -331,6 +341,37 @@ public struct DeploymentConfig: Codable, Sendable {
         runtimeFallbacks = try c.decode(RuntimeFallbacks.self, forKey: .runtimeFallbacks)
         postureEndpoint = try? c.decodeIfPresent(String.self, forKey: .postureEndpoint)
         allowUserPostureOverride = (try? c.decodeIfPresent(Bool.self, forKey: .allowUserPostureOverride)) ?? false
+        ledgerTenancy = try? c.decodeIfPresent(String.self, forKey: .ledgerTenancy)
+        deploymentTier = try? c.decodeIfPresent(String.self, forKey: .deploymentTier)
+        ledgerName = try? c.decodeIfPresent(String.self, forKey: .ledgerName)
+    }
+}
+
+/// A tenant on a shared ledger: its scopes are "<tenant>/<core>/<id>" on `ledger`.
+public struct LedgerTenant: Equatable, Sendable {
+    public let tenant: String
+    public let ledger: String
+}
+
+extension ShyConfig {
+    /// Where this deployment's scopes live; the same rule as the web SDK
+    /// (clients/utilities/tenancy.js) and sdk-android (ShyConfig.ledgerTenant).
+    /// Nil for a dedicated chain (Thumbprint): scopes are the poll id alone.
+    public func ledgerTenant() throws -> LedgerTenant? {
+        guard deployment.ledgerTenancy == "shared" else { return nil }
+        guard app.id.range(of: "^[a-z0-9][a-z0-9_-]{0,62}$", options: .regularExpression) != nil else {
+            throw ShywareError.invalidManifest("A shared-ledger manifest needs a valid app.id (its tenant id)")
+        }
+        guard let ledger = deployment.ledgerName ?? (deployment.deploymentTier == "community" ? "community" : nil) else {
+            throw ShywareError.invalidManifest("A shared-ledger manifest needs deployment.deployment_tier \"community\" or deployment.ledger_name")
+        }
+        return LedgerTenant(tenant: app.id, ledger: ledger)
+    }
+
+    /// The scope a poll's keys are attested for (and recovery reads sign over).
+    public func voteScope(pollId: String) throws -> String {
+        guard let t = try ledgerTenant() else { return pollId }
+        return "\(t.tenant)/voting/\(pollId)"
     }
 }
 

@@ -442,8 +442,9 @@ public actor VotingClient {
         }
         let pq = voterKey.flatMap { signed == nil ? nil : VoterPqKey(ed25519Seed: $0.rawRepresentation) }
         let a = try await enclaveClient.attestKey(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
-                                                  identityKeyHex: device.identityKeyHex, voterPubKeyHex: voterPubKeyHex, pollId: pollId,
-                                                  voterPubKeyPqHex: pq?.publicKeyHex)
+                                                  identityKeyHex: device.identityKeyHex, voterPubKeyHex: voterPubKeyHex,
+                                                  pollId: try manifest.voteScope(pollId: pollId),
+                                                  voterPubKeyPqHex: pq?.publicKeyHex, ledger: try manifest.ledgerTenant()?.ledger)
         var pqFields: [String: Any] = [:]
         if let pq, let signed, let bound = a.signaturePq {
             pqFields = ["voter_pub_key_pq": pq.publicKeyHex, "voter_sig_pq": try pq.signature(for: signed).base64EncodedString(), "idv_attestation_sig_pq": bound]
@@ -527,7 +528,7 @@ public actor VotingClient {
         let publicKeyHex = Self.hex(key.publicKey.rawRepresentation)
         guard let attested = try await attestBallotKey(pollId: pollId, voterPubKeyHex: publicKeyHex, diditSessionId: nil) else { return nil }
         let timestamp = Int(Date().timeIntervalSince1970)
-        let deviceSig = try key.signature(for: Data(Self.reconcileReadMessage(scope: pollId, identityHash: attested.identityHash, timestamp: timestamp).utf8))
+        let deviceSig = try key.signature(for: Data(Self.reconcileReadMessage(scope: try manifest.voteScope(pollId: pollId), identityHash: attested.identityHash, timestamp: timestamp).utf8))
         let body: [String: Any] = [
             "poll_id": pollId, "identity_hash": attested.identityHash, "voter_pub_key": publicKeyHex,
             "idv_attestation_sig": Self.hex(attested.signature), "timestamp": timestamp,

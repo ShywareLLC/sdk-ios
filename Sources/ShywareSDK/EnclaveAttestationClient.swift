@@ -147,7 +147,8 @@ public actor EnclaveAttestationClient {
     /// swapped on the way in, and the enclave answers `signaturePq`, its own
     /// ML-DSA-65 binding of both keys.
     public func attestKey(userId: String, deviceId: String, secretHex: String, identityKeyHex: String,
-                          voterPubKeyHex: String, pollId: String, voterPubKeyPqHex: String? = nil) async throws -> (signature: Data, identityHash: String, signaturePq: String?) {
+                          voterPubKeyHex: String, pollId: String, voterPubKeyPqHex: String? = nil,
+                          ledger: String? = nil) async throws -> (signature: Data, identityHash: String, signaturePq: String?) {
         guard let secret = Data(hexString: secretHex) else { throw EnclaveAttestationError.invalidSignatureHex }
         let timestamp = ISO8601DateFormatter().string(from: Date())
         var fields = ["shyware-ballot-key-request-v1", userId, deviceId, voterPubKeyHex, pollId, timestamp]
@@ -162,6 +163,8 @@ public actor EnclaveAttestationClient {
             "timestamp": timestamp, "mac": mac, "identity_key": identityKeyHex,
         ]
         if let voterPubKeyPqHex { body["voter_pub_key_pq"] = voterPubKeyPqHex }
+        // A tenant scope ("<tenant>/voting/<poll>") names its ledger at the enclave.
+        if let ledger { body["ledger"] = ledger }
         let decoded: EnclaveAttestationResponse = try await postJSON("/attest", body)
         guard let sigBytes = Data(hexString: decoded.idvAttestationSigHex) else {
             throw EnclaveAttestationError.invalidSignatureHex
