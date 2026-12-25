@@ -129,14 +129,16 @@ public enum TenantBallot {
 
     /// After an erase: changes the person's ballot with this poll's new key (enrollment is the new key's).
     public static func recoverAndChange(org: OrgClient, enclave: TenantEnrollmentClient, ledger: String, tenant: String, device: DiditDevice,
-                                        pollId: String, key: VoterKey, enrollment: ScopeAttestation, choices: [String]) async throws -> Ballot {
+                                        pollId: String, key: VoterKey, enrollment: ScopeAttestation, choices: [String],
+                                        sealed: Bool = false) async throws -> Ballot {
         let target = try await org.recoveryTarget(try recoveryTargetRequest(tenant: tenant, pollId: pollId, key: key, enrollment: enrollment))
         guard let old = target["old_submission_id"] as? String else { throw EnrollmentRefusal(status: 0, code: "no_ballot", message: "No ballot of yours to change on this proposal") }
-        let draft = try change(pollId: pollId, key: key, enrollment: enrollment, beacon: try await org.beacon(), choices: choices, oldSubmissionId: old)
+        // sealed: the ballot recommits under the new key, which then owns it; keep the result's `sealed` to reveal it.
+        let draft = try change(pollId: pollId, key: key, enrollment: enrollment, beacon: try await org.beacon(), choices: choices, oldSubmissionId: old, sealed: sealed)
         var d = draft.envelope["data"] as! [String: Any]
         let approval = try await enclave.authorizeRecovery(ledger: ledger, tenant: tenant, device: device, data: [
             "scoping_id": pollId, "identity_hash": enrollment.identityHash, "old_submission_id": old, "voter_pub_key": pubHex(key),
-            "new_submission_nonce": d["new_submission_nonce"] as! String, "new_choices": choices,
+            "new_submission_nonce": d["new_submission_nonce"] as! String, "new_choices": d["new_choices"] as? [String] ?? [],
         ])
         var auth = approval
         let co = try await org.cosignRecovery(approval)
@@ -144,7 +146,7 @@ public enum TenantBallot {
         d["recovery_authorization"] = auth
         let envelope: [String: Any] = ["type": 6, "data": d]
         _ = try await org.submitBallot(envelope)
-        return Ballot(envelope: envelope, submissionId: draft.submissionId)
+        return Ballot(envelope: envelope, submissionId: draft.submissionId, sealed: draft.sealed)
     }
 }
 
