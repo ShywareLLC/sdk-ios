@@ -76,4 +76,18 @@ final class NotesTests: XCTestCase {
         XCTAssertTrue(authority.publicKey.isValidSignature(Data(base64Encoded: d["authority_sig"] as! String)!, for: m))
         XCTAssertTrue(alice.spend.publicKey.isValidSignature(Data(base64Encoded: (d["signatures"] as! [String])[0])!, for: m))
     }
+
+    func testKeychainStoreKeepsTheSameKeysAndAddress() throws {
+        let store = KeychainNoteKeyStore(appId: "notes-test-\(UUID().uuidString.prefix(8))")
+        defer { store.forget(tenant: "oneway") }
+        let first = try store.keys(tenant: "oneway")
+        let again = try XCTUnwrap(store.existing(tenant: "oneway"))
+        XCTAssertEqual(first.spendPubHex, again.spendPubHex)
+        XCTAssertEqual(first.kemPubHex, again.kemPubHex)
+        try store.saveAddress(["kem_pub": first.kemPubHex, "tenant": "oneway"], tenant: "oneway")
+        XCTAssertEqual(store.address(tenant: "oneway")?["kem_pub"] as? String, first.kemPubHex)
+        store.forget(tenant: "oneway")
+        XCTAssertNil(store.existing(tenant: "oneway"))
+        XCTAssertNil(store.address(tenant: "oneway"))
+    }
 }

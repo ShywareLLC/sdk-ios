@@ -87,6 +87,45 @@ extension ISO8601DateFormatter {
     }()
 }
 
+/// A Didit session a consumer's server opened (the SDK's adapters/server/diditSession route).
+public struct DiditSession: Sendable, Equatable {
+    public let sessionId: String
+    public let userId: String
+    public let url: URL
+}
+
+/// The client half of the SDK's server route `POST /api/identity/didit-session`
+/// {deviceCommitment, platform}: the signed-in person's one Didit verification,
+/// bound to EnrollmentSecretStore.commitment. `serverBase` is the consumer's own
+/// server; `headers` carries its sign-in. The twin of sdk-android's DiditSessionClient.
+public struct DiditSessionClient: Sendable {
+    private let url: URL?
+    private let session: URLSession
+    private let headers: @Sendable () async throws -> [String: String]
+
+    public init(serverBase: String, session: URLSession = .shared, headers: @escaping @Sendable () async throws -> [String: String] = { [:] }) {
+        url = URL(string: (serverBase.hasSuffix("/") ? String(serverBase.dropLast()) : serverBase) + "/api/identity/didit-session")
+        self.session = session
+        self.headers = headers
+    }
+
+    public func start(deviceCommitment: String, platform: String = "ios") async throws -> DiditSession {
+        guard let url else { throw EnclaveAttestationError.invalidURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in try await headers() { request.setValue(v, forHTTPHeaderField: k) }
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["deviceCommitment": deviceCommitment, "platform": platform])
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        guard status == 200, let id = body["sessionId"] as? String, let link = (body["url"] as? String).flatMap(URL.init(string:)) else {
+            throw EnrollmentRefusal(status: status, code: body["code"] as? String, message: body["error"] as? String ?? "Verification couldn't start. Try again.")
+        }
+        return DiditSession(sessionId: id, userId: body["userId"] as? String ?? "", url: link)
+    }
+}
+
 /// The enclave calls for tenant enrollment.
 public actor TenantEnrollmentClient {
     private let gateBase: String

@@ -272,3 +272,58 @@ public final class NotesClient: @unchecked Sendable {
     /// This device's notes of an asset.
     public func mine(assetId: String, keys: NoteKeys) async throws -> [Notes.Owned] { Notes.findMine(records: try await records(assetId: assetId), keys: keys) }
 }
+
+/// Keeps a payee's receive keys (both seeds) and its public receive address in
+/// this device's Keychain, one set per tenant (the iOS twin of Android's
+/// ReceiveKeyStore). Not part of ShywareWipe: the seeds are the money, and
+/// notes held under forgotten keys become unspendable.
+public struct KeychainNoteKeyStore: Sendable {
+    let service: String
+
+    public init(appId: String) { service = "com.comission.shyware.\(appId).notekeys" }
+
+    /// This tenant's keys, created and kept on first use.
+    public func keys(tenant: String) throws -> NoteKeys {
+        if let k = existing(tenant: tenant) { return k }
+        let k = NoteKeys()
+        try put("keys:\(tenant)", Data((Notes.hex(k.spend.rawRepresentation) + ":" + Notes.hex(k.kemSeed)).utf8))
+        return k
+    }
+
+    public func existing(tenant: String) -> NoteKeys? {
+        guard let raw = get("keys:\(tenant)").flatMap({ String(data: $0, encoding: .utf8) }) else { return nil }
+        let parts = raw.split(separator: ":").map(String.init)
+        guard parts.count == 2, let s = Data(hexString: parts[0]), let k = Data(hexString: parts[1]) else { return nil }
+        return try? NoteKeys(spendSeed: s, kemSeed: k)
+    }
+
+    /// The receive address for these keys, kept with them (it is public).
+    public func saveAddress(_ address: [String: Any], tenant: String) throws {
+        try put("address:\(tenant)", try JSONSerialization.data(withJSONObject: address))
+    }
+
+    public func address(tenant: String) -> [String: Any]? {
+        get("address:\(tenant)").flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    }
+
+    /// Forgets the keys and address; notes still held under them become unspendable.
+    public func forget(tenant: String) {
+        for a in ["keys:\(tenant)", "address:\(tenant)"] {
+            SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: a] as CFDictionary)
+        }
+    }
+
+    private func put(_ account: String, _ data: Data) throws {
+        SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account] as CFDictionary)
+        let status = SecItemAdd([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account,
+                                 kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly] as CFDictionary, nil)
+        guard status == errSecSuccess else { throw Notes.Refusal(message: "Keychain write failed (\(status))") }
+    }
+
+    private func get(_ account: String) -> Data? {
+        var item: CFTypeRef?
+        guard SecItemCopyMatching([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account,
+                                   kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne] as CFDictionary, &item) == errSecSuccess else { return nil }
+        return item as? Data
+    }
+}
