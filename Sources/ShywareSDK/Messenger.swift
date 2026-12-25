@@ -93,6 +93,9 @@ public struct ChatMessage: Sendable, Equatable {
     public let text: String
     public let from: String
     public let at: String
+    public init(submissionId: String, text: String, from: String, at: String) {
+        self.submissionId = submissionId; self.text = text; self.from = from; self.at = at
+    }
 }
 
 public struct MessengerError: Error, LocalizedError, Sendable {
