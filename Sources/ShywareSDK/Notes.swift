@@ -1,0 +1,274 @@
+import CryptoKit
+import Foundation
+
+// Wire notes (core domain/state/shynotes): the Swift half of the web SDK's
+// clients/notes and Android's Notes.kt. Callers only, no UI.
+//
+// Money as two lists: each note is a List 1 entry {amount, kem_ct} under a
+// one-time owner commitment; List 2 holds one holder hash per note that only
+// the admission gate can derive. Payer initiated:
+//
+//   1. NoteKeys: an ML-DSA-65 spend key and an ML-KEM-768 receive key, kept as
+//      their seeds (store both in the Keychain).
+//   2. Enroll the spend key for Notes.receiveScope(tenant) like any scope,
+//      then NotesClient.requestReceiveAddress: a reusable address the enclave
+//      signs, with the payee's identity sealed to it. Share it with payers.
+//   3. Notes.payTo encapsulates to the receive key: the shared secret gives a
+//      one-time tag and the owner commitment; Notes.findMine finds the notes
+//      these keys can spend by trial decapsulation, on the device.
+//   4. Notes.buildPay signs with the spend key; the tenant authority signs
+//      mints (buildMint) and co-signs burns (signAsAuthority).
+
+/// A payee's receive keys. The same seeds give the same keys on web and Android.
+public struct NoteKeys {
+    public static let kemPublicKeyBytes = 1184
+    public static let kemCiphertextBytes = 1088
+
+    /// The ML-DSA-65 spend key (its 32-byte seed is `spend.rawRepresentation`).
+    public let spend: VoterKey
+    /// The ML-KEM-768 seed (64 bytes, d || z): the receive key's private half.
+    public let kemSeed: Data
+    /// The receive key (1184 bytes).
+    public let kemPublicKey: Data
+    private let cryptoKitKEM: Any?
+
+    /// Fresh keys.
+    public init() {
+        var seed = Data(count: 64)
+        let status = seed.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 64, $0.baseAddress!) }
+        precondition(status == errSecSuccess, "SecRandomCopyBytes failed")
+        try! self.init(spendSeed: VoterKey().rawRepresentation, kemSeed: seed)
+    }
+
+    public init(spendSeed: Data, kemSeed: Data) throws {
+        try self.init(spendSeed: spendSeed, kemSeed: kemSeed, engine: .automatic)
+    }
+
+    /// `engine: .javaScript` forces the pre-26 path (tests run both on 26).
+    init(spendSeed: Data, kemSeed: Data, engine: VoterKey.Engine) throws {
+        guard kemSeed.count == 64 else { throw CryptoKitError.incorrectKeySize }
+        spend = try VoterKey(seed: spendSeed, engine: engine)
+        self.kemSeed = kemSeed
+        if engine == .automatic, #available(iOS 26.0, macOS 26.0, *) {
+            let key = try MLKEM768.PrivateKey(seedRepresentation: kemSeed, publicKey: nil)
+            cryptoKitKEM = key
+            kemPublicKey = key.publicKey.rawRepresentation
+        } else {
+            cryptoKitKEM = nil
+            kemPublicKey = try MLDSAJavaScript.shared.kemPublicKey(seed: kemSeed)
+        }
+    }
+
+    public var spendPubHex: String { spend.publicKeyHex }
+    public var kemPubHex: String { Notes.hex(kemPublicKey) }
+
+    /// The shared secret for a note's ciphertext (a wrong key gives a wrong secret).
+    public func decapsulate(_ cipherText: Data) throws -> Data {
+        if #available(iOS 26.0, macOS 26.0, *), let key = cryptoKitKEM as? MLKEM768.PrivateKey {
+            return try key.decapsulate(cipherText).withUnsafeBytes { Data($0) }
+        }
+        return try MLDSAJavaScript.shared.kemDecapsulate(seed: kemSeed, cipherText: cipherText)
+    }
+}
+
+public enum Notes {
+    public struct Beacon: Sendable { public let hash: String; public let height: Int64
+        public init(hash: String, height: Int64) { self.hash = hash; self.height = height } }
+    public struct Envelope: @unchecked Sendable { public let envelope: [String: Any]; public let noteIds: [String] }
+    /// A note these keys can spend: the published note and its tag.
+    public struct Owned: @unchecked Sendable {
+        public let note: [String: Any]; public let tag: String
+        public var amount: Int64 { ((note["payload"] as? [String: Any])?["amount"] as? NSNumber)?.int64Value ?? 0 }
+        public var noteId: String { note["submission_id"] as? String ?? "" }
+    }
+    /// An owned note with the keys and address that own it, ready to spend.
+    public struct Spendable { public let owned: Owned; public let keys: NoteKeys; public let address: [String: Any]
+        public init(owned: Owned, keys: NoteKeys, address: [String: Any]) { self.owned = owned; self.keys = keys; self.address = address } }
+
+    public struct Refusal: Error, LocalizedError { public let message: String; public var errorDescription: String? { message } }
+
+    public static func receiveScope(tenant: String) -> String { "\(tenant)/notes/receive" }
+    public static func addressRequestMessage(tenant: String, kemPubHex: String) -> String { "shynotes-address-request-v1:\(tenant):\(kemPubHex)" }
+
+    static func hex<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 { bytes.map { String(format: "%02x", $0) }.joined() }
+    private static func sha256(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
+    private static func sha256Hex(_ s: String) -> String { hex(sha256(Data(s.utf8))) }
+    private static func randomHex() -> String { hex((0..<32).map { _ in UInt8.random(in: 0...255) }) }
+    private static func str(_ d: [String: Any], _ k: String) -> String { d[k] as? String ?? "" }
+
+    public static func addressId(_ a: [String: Any]) -> String {
+        sha256Hex("shynotes-address-v1\0\(str(a, "tenant"))\0\(str(a, "kem_pub"))\0\(str(a, "spend_pub"))\0\(str(a, "holder"))")
+    }
+    public static func noteOwner(spendPubHex: String, tagHex: String) -> String { sha256Hex("shynotes-owner-v1:\(spendPubHex):\(tagHex)") }
+    public static func tag(fromSecret secret: Data) -> String { hex(sha256(Data("shynotes-tag-v1\0".utf8) + secret)) }
+    public static func noteId(beaconHex: String, nonceHex: String, index: Int) -> String {
+        var i = UInt32(index).bigEndian
+        return hex(sha256((Data(hexString: beaconHex) ?? Data()) + (Data(hexString: nonceHex) ?? Data()) + Data(bytes: &i, count: 4)))
+    }
+
+    private static func amount(_ v: Any?) -> Int64 { (v as? NSNumber)?.int64Value ?? 0 }
+
+    public static func outputsHash(_ outputs: [[String: Any]]) -> String {
+        sha256Hex(outputs.map { o in
+            "\(amount(o["amount"])):\(sha256Hex(str(o, "kem_ct"))):\(str(o, "owner_hash")):\(addressId(o["address"] as? [String: Any] ?? [:]))"
+        }.joined(separator: "\n"))
+    }
+
+    /// The 32 bytes the spend keys (pay) and the tenant authority (mint, burn) sign.
+    public static func message(tenant: String, envelope: [String: Any]) -> Data {
+        let op = envelope["op"] as? String ?? ""
+        let d = envelope["data"] as? [String: Any] ?? [:]
+        let issuance = op == "mint" ? str(d, "issuance_id") : str(d, "burn")
+        let inputs = (d["inputs"] as? [[String: Any]] ?? []).map { str($0, "note_id") }.joined(separator: ",")
+        return sha256(Data("shynotes-\(op)-v1\0\(tenant)\0\(str(d, "scoping_id"))\0\(str(d, "submission_nonce"))\0\(str(d, "beacon_block_hash"))\0\(issuance)\0\(inputs)\0\(outputsHash(d["outputs"] as? [[String: Any]] ?? []))".utf8))
+    }
+
+    private static func encapsulate(_ kemPub: Data) throws -> (Data, Data) {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            let r = try MLKEM768.PublicKey(rawRepresentation: kemPub).encapsulate()
+            return (r.encapsulated, r.sharedSecret.withUnsafeBytes { Data($0) })
+        }
+        let r = try MLDSAJavaScript.shared.kemEncapsulate(publicKey: kemPub)
+        return (r.cipherText, r.sharedSecret)
+    }
+
+    /// One output paying `amount` to `address` (the payer's half; the tag goes to the gate, never the ledger).
+    public static func payTo(address: [String: Any], amount: Int64) throws -> [String: Any] {
+        guard amount >= 1 else { throw Refusal(message: "an amount is a positive integer in the asset's smallest unit") }
+        guard let kemPub = Data(hexString: str(address, "kem_pub")), kemPub.count == NoteKeys.kemPublicKeyBytes, str(address, "spend_pub").count == 3904
+        else { throw Refusal(message: "not a receive address") }
+        let (ct, secret) = try encapsulate(kemPub)
+        let t = tag(fromSecret: secret)
+        return ["amount": amount, "kem_ct": ct.base64EncodedString(), "owner_hash": noteOwner(spendPubHex: str(address, "spend_pub"), tagHex: t), "tag": t, "address": address]
+    }
+
+    /// The notes in an asset's records these keys can spend (one decapsulation each, on the device).
+    public static func findMine(records: [String: Any], keys: NoteKeys) -> [Owned] {
+        (records["submissions"] as? [[String: Any]] ?? []).compactMap { note in
+            guard let ct = Data(base64Encoded: str(note["payload"] as? [String: Any] ?? [:], "kem_ct")), ct.count == NoteKeys.kemCiphertextBytes,
+                  let secret = try? keys.decapsulate(ct) else { return nil }
+            let t = tag(fromSecret: secret)
+            return str(note, "owner_hash") == noteOwner(spendPubHex: keys.spendPubHex, tagHex: t) ? Owned(note: note, tag: t) : nil
+        }
+    }
+
+    private static func base(assetId: String, beacon: Beacon) throws -> [String: Any] {
+        guard assetId.range(of: "^[a-z0-9][a-z0-9._-]{0,63}$", options: .regularExpression) != nil else { throw Refusal(message: "invalid asset id") }
+        let hash = beacon.hash.lowercased()
+        guard hash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { throw Refusal(message: "a beacon hash is 32 bytes of hex") }
+        return ["scoping_id": assetId, "submission_nonce": randomHex(), "beacon_block_hash": hash, "beacon_block_height": beacon.height]
+    }
+
+    private static func withIds(_ envelope: [String: Any]) -> Envelope {
+        let d = envelope["data"] as? [String: Any] ?? [:]
+        let count = (d["outputs"] as? [Any])?.count ?? 0
+        return Envelope(envelope: envelope, noteIds: (0..<count).map { noteId(beaconHex: str(d, "beacon_block_hash"), nonceHex: str(d, "submission_nonce"), index: $0) })
+    }
+
+    /// A payment: spends `spend`, pays `outputs` (from payTo); `burn` names a pending burn issuance (then signAsAuthority).
+    public static func buildPay(tenant: String, assetId: String, beacon: Beacon, spend: [Spendable], outputs: [[String: Any]], burn: String? = nil) throws -> Envelope {
+        guard !spend.isEmpty else { throw Refusal(message: "a payment spends at least one note") }
+        var d = try base(assetId: assetId, beacon: beacon)
+        d["inputs"] = spend.map { ["note_id": $0.owned.noteId, "tag": $0.owned.tag, "address": $0.address] as [String: Any] }
+        d["outputs"] = outputs
+        if let burn {
+            guard burn.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { throw Refusal(message: "burn is a pending issuance id") }
+            d["burn"] = burn
+        }
+        let m = message(tenant: tenant, envelope: ["op": "pay", "data": d])
+        d["signatures"] = try spend.map { try $0.keys.spend.signature(for: m).base64EncodedString() }
+        return withIds(["op": "pay", "data": d])
+    }
+
+    /// A pending mint issuance placed into outputs; `sign` is a tenant authority key's ML-DSA-65 signer.
+    public static func buildMint(tenant: String, assetId: String, beacon: Beacon, issuanceId: String, outputs: [[String: Any]], sign: (Data) throws -> Data) throws -> Envelope {
+        guard issuanceId.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { throw Refusal(message: "issuanceId is a pending issuance id") }
+        guard !outputs.isEmpty else { throw Refusal(message: "a mint places its issuance into at least one note") }
+        var d = try base(assetId: assetId, beacon: beacon)
+        d["issuance_id"] = issuanceId; d["outputs"] = outputs
+        return try signAsAuthority(tenant: tenant, envelope: ["op": "mint", "data": d], sign: sign)
+    }
+
+    /// The tenant authority's signature on a mint or a burning payment.
+    public static func signAsAuthority(tenant: String, envelope: [String: Any], sign: (Data) throws -> Data) throws -> Envelope {
+        var d = envelope["data"] as? [String: Any] ?? [:]
+        d["authority_sig"] = try sign(message(tenant: tenant, envelope: envelope)).base64EncodedString()
+        var out = envelope; out["data"] = d
+        return withIds(out)
+    }
+
+    /// Picks notes (largest first) to pay `amount` to `payee`, with change to `changeAddress`.
+    public static func planPayment(mine: [Spendable], amount: Int64, payee: [String: Any], changeAddress: [String: Any]) throws -> (spend: [Spendable], outputs: [[String: Any]]) {
+        guard amount >= 1 else { throw Refusal(message: "an amount is a positive integer") }
+        var spend: [Spendable] = []; var total: Int64 = 0
+        for m in mine.sorted(by: { $0.owned.amount > $1.owned.amount }) { if total >= amount { break }; spend.append(m); total += m.owned.amount }
+        guard total >= amount else { throw Refusal(message: "insufficient funds") }
+        var outputs = [try payTo(address: payee, amount: amount)]
+        if total > amount { outputs.append(try payTo(address: changeAddress, amount: total - amount)) }
+        return (spend, outputs)
+    }
+}
+
+/// The enclave's /notes/address and the consumer server's notes routes
+/// (twoListRoutes core "notes": beacon, assets, records, issuances, submit).
+public final class NotesClient: @unchecked Sendable {
+    private let base: String
+    private let prefix: String
+    private let session: URLSession
+    private let headers: @Sendable () async -> [String: String]
+
+    public init(apiBase: String, prefix: String = "/api/notes", session: URLSession = .shared, headers: @escaping @Sendable () async -> [String: String] = { [:] }) {
+        self.base = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
+        self.prefix = prefix; self.session = session; self.headers = headers
+    }
+
+    /// A reusable receive address; `enrollment` is for Notes.receiveScope(tenant) and keys.spendPubHex.
+    public func requestReceiveAddress(gateBase: String, ledger: String, tenant: String, keys: NoteKeys, enrollment: ScopeAttestation) async throws -> [String: Any] {
+        let proof = try keys.spend.signature(for: Data(Notes.addressRequestMessage(tenant: tenant, kemPubHex: keys.kemPubHex).utf8)).base64EncodedString()
+        let gate = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
+        let (status, out) = try await send(URL(string: gate + "/notes/address"), body: [
+            "ledger": ledger, "tenant": tenant, "kem_pub": keys.kemPubHex, "spend_pub": keys.spendPubHex,
+            "identity_hash": enrollment.identityHash, "idv_attestation_sig": enrollment.signatureBase64, "proof": proof,
+        ], authorized: false)
+        guard (200..<300).contains(status), let address = out as? [String: Any] else { throw Notes.Refusal(message: (out as? [String: Any])?["error"] as? String ?? "Enclave HTTP \(status)") }
+        guard address["spend_pub"] as? String == keys.spendPubHex, address["kem_pub"] as? String == keys.kemPubHex else { throw Notes.Refusal(message: "unexpected address response") }
+        return address
+    }
+
+    private func send(_ url: URL?, body: Any? = nil, authorized: Bool = true) async throws -> (Int, Any?) {
+        guard let url else { throw EnclaveAttestationError.invalidURL }
+        var req = URLRequest(url: url)
+        if authorized { for (k, v) in await headers() { req.setValue(v, forHTTPHeaderField: k) } }
+        if let body {
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await session.data(for: req)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, try? JSONSerialization.jsonObject(with: data))
+    }
+
+    private func call(_ path: String, body: Any? = nil) async throws -> Any? {
+        let (status, out) = try await send(URL(string: base + prefix + path), body: body)
+        guard (200..<300).contains(status) else { throw Notes.Refusal(message: (out as? [String: Any])?["error"] as? String ?? "HTTP \(status)") }
+        return out
+    }
+    private func id(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? s }
+
+    public func beacon() async throws -> Notes.Beacon {
+        let o = try await call("/beacon") as? [String: Any] ?? [:]
+        let height = (o["height"] as? NSNumber)?.int64Value ?? Int64(o["height"] as? String ?? "") ?? 0
+        return Notes.Beacon(hash: o["hash"] as? String ?? "", height: height)
+    }
+    public func assets() async throws -> [[String: Any]] { try await call("/assets") as? [[String: Any]] ?? [] }
+    /// The asset's records ({period, submissions, participants}).
+    public func records(assetId: String) async throws -> [String: Any] {
+        let o = try await call("/records/\(id(assetId))") as? [String: Any] ?? [:]
+        if let s = o["records"] as? String { return (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any] ?? [:] }
+        return o["records"] as? [String: Any] ?? [:]
+    }
+    public func issuances(assetId: String) async throws -> [[String: Any]] { try await call("/issuances/\(id(assetId))") as? [[String: Any]] ?? [] }
+    public func submit(_ envelope: [String: Any]) async throws -> [String: Any] { try await call("/submit", body: envelope) as? [String: Any] ?? [:] }
+    /// This device's notes of an asset.
+    public func mine(assetId: String, keys: NoteKeys) async throws -> [Notes.Owned] { Notes.findMine(records: try await records(assetId: assetId), keys: keys) }
+}

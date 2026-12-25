@@ -1,0 +1,79 @@
+import XCTest
+import CryptoKit
+@testable import ShywareSDK
+
+/// Wire notes, pinned to the web SDK's and Android's vectors, on both engines
+/// (CryptoKit on 26, the bundled JavaScriptCore engine forced here).
+final class NotesTests: XCTestCase {
+    private func sha256Hex(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    private let beacon = Notes.Beacon(hash: String(repeating: "AB", count: 32), height: 41)
+
+    private func address(_ k: NoteKeys) -> [String: Any] {
+        ["tenant": "oneway", "kem_pub": k.kemPubHex, "spend_pub": k.spendPubHex, "holder": "aG9sZGVy", "sig": "c2ln"]
+    }
+    private func published(_ o: [String: Any], _ id: String) -> [String: Any] {
+        ["submission_id": id, "payload": ["amount": o["amount"]!, "kem_ct": o["kem_ct"]!], "owner_hash": o["owner_hash"]!]
+    }
+
+    func testVectorsMatchWebAndAndroidOnBothEngines() throws {
+        for engine in [VoterKey.Engine.automatic, .javaScript] {
+            let k = try NoteKeys(spendSeed: Data(repeating: 7, count: 32), kemSeed: Data(repeating: 7, count: 64), engine: engine)
+            XCTAssertEqual(sha256Hex(k.kemPublicKey), "c12e9e39db6758fc2ba63a638785b04f8efe3d7df23ba09803b4e39ba2fbc707")
+            XCTAssertTrue(sha256Hex(k.spend.publicKey.rawRepresentation).hasPrefix("d3a1e51e"))
+        }
+        let a: [String: Any] = ["tenant": "oneway", "kem_pub": String(repeating: "ab", count: 1184), "spend_pub": String(repeating: "cd", count: 1952), "holder": "aG9sZGVy", "sig": "x"]
+        let env: [String: Any] = ["op": "pay", "data": [
+            "scoping_id": "usd", "submission_nonce": String(repeating: "22", count: 32), "beacon_block_hash": String(repeating: "11", count: 32),
+            "inputs": [["note_id": String(repeating: "01", count: 32)]],
+            "outputs": [["amount": 5, "kem_ct": "Y3Q=", "owner_hash": String(repeating: "ee", count: 32), "address": a]],
+            "burn": String(repeating: "0b", count: 32)] as [String: Any]]
+        XCTAssertEqual(Notes.hex(Notes.message(tenant: "oneway", envelope: env)), "3fbd19ca1402e22a3db87d07d554aab218fa31f98bcfd658635f18a3a65a3050")
+        XCTAssertEqual(Notes.noteId(beaconHex: String(repeating: "11", count: 32), nonceHex: String(repeating: "22", count: 32), index: 1),
+                       sha256Hex(Data(repeating: 0x11, count: 32) + Data(repeating: 0x22, count: 32) + Data([0, 0, 0, 1])))
+    }
+
+    func testEnginesInteroperate() throws {
+        let cryptoKit = try NoteKeys(spendSeed: Data(repeating: 1, count: 32), kemSeed: Data(repeating: 2, count: 64), engine: .automatic)
+        let js = try NoteKeys(spendSeed: Data(repeating: 1, count: 32), kemSeed: Data(repeating: 2, count: 64), engine: .javaScript)
+        let out = try Notes.payTo(address: address(cryptoKit), amount: 9)
+        let records: [String: Any] = ["submissions": [published(out, String(repeating: "01", count: 32))]]
+        XCTAssertEqual(Notes.findMine(records: records, keys: js).first?.tag, out["tag"] as? String)
+        XCTAssertEqual(Notes.findMine(records: records, keys: cryptoKit).count, 1)
+    }
+
+    func testPayeeFindsWhatItWasPaidAndPaysWithChange() throws {
+        let alice = NoteKeys(), bob = NoteKeys()
+        let a = try Notes.payTo(address: address(alice), amount: 60), b = try Notes.payTo(address: address(alice), amount: 30)
+        let other = try Notes.payTo(address: address(bob), amount: 5)
+        let records: [String: Any] = ["submissions": [published(a, String(repeating: "01", count: 32)), published(b, String(repeating: "02", count: 32)), published(other, String(repeating: "03", count: 32))]]
+        let mine = Notes.findMine(records: records, keys: alice).map { Notes.Spendable(owned: $0, keys: alice, address: address(alice)) }
+        XCTAssertEqual(mine.map(\.owned.amount).sorted(), [30, 60])
+        let plan = try Notes.planPayment(mine: mine, amount: 70, payee: address(bob), changeAddress: address(alice))
+        XCTAssertEqual(plan.outputs.map { $0["amount"] as? Int64 }, [70, 20])
+        let pay = try Notes.buildPay(tenant: "oneway", assetId: "usd", beacon: beacon, spend: plan.spend, outputs: plan.outputs)
+        let d = pay.envelope["data"] as! [String: Any]
+        XCTAssertEqual(d["beacon_block_hash"] as? String, String(repeating: "ab", count: 32))
+        let m = Notes.message(tenant: "oneway", envelope: pay.envelope)
+        let sigs = d["signatures"] as! [String]
+        XCTAssertTrue(alice.spend.publicKey.isValidSignature(Data(base64Encoded: sigs[0])!, for: m))
+        XCTAssertEqual(pay.noteIds.count, 2)
+        XCTAssertThrowsError(try Notes.planPayment(mine: mine, amount: 91, payee: address(bob), changeAddress: address(alice)))
+    }
+
+    func testMintAndBurnCarryTheAuthoritySignature() throws {
+        let alice = NoteKeys(), authority = VoterKey()
+        let mint = try Notes.buildMint(tenant: "oneway", assetId: "usd", beacon: beacon, issuanceId: String(repeating: "0a", count: 32),
+                                       outputs: [try Notes.payTo(address: address(alice), amount: 100)], sign: authority.signature(for:))
+        let md = mint.envelope["data"] as! [String: Any]
+        XCTAssertTrue(authority.publicKey.isValidSignature(Data(base64Encoded: md["authority_sig"] as! String)!, for: Notes.message(tenant: "oneway", envelope: mint.envelope)))
+        let out = (md["outputs"] as! [[String: Any]])[0]
+        let owned = try XCTUnwrap(Notes.findMine(records: ["submissions": [published(out, String(repeating: "03", count: 32))]], keys: alice).first)
+        let burn = try Notes.buildPay(tenant: "oneway", assetId: "usd", beacon: beacon, spend: [.init(owned: owned, keys: alice, address: address(alice))],
+                                      outputs: [try Notes.payTo(address: address(alice), amount: 40)], burn: String(repeating: "0b", count: 32))
+        let cosigned = try Notes.signAsAuthority(tenant: "oneway", envelope: burn.envelope, sign: authority.signature(for:))
+        let d = cosigned.envelope["data"] as! [String: Any]
+        let m = Notes.message(tenant: "oneway", envelope: cosigned.envelope)
+        XCTAssertTrue(authority.publicKey.isValidSignature(Data(base64Encoded: d["authority_sig"] as! String)!, for: m))
+        XCTAssertTrue(alice.spend.publicKey.isValidSignature(Data(base64Encoded: (d["signatures"] as! [String])[0])!, for: m))
+    }
+}
