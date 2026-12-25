@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.44
+
+- `Messenger` (actor) and `MessengerCrypto`: a messenger on the shychat core, byte-compatible with the web SDK's `clients/messenger` and sdk-android 0.4.19. Each message gets a fresh ML-DSA-65 key and message nonce enrolled at `/enroll/oidc`, and is sealed with AES-256-GCM under the conversation key (AAD = scope). Write-only by default; `send(keep: true)` returns a `KeptMessage` for `unsend`. Live test `MessengerLiveTests` (opt-in, `SCYTALE_LIVE_DIR`).
+
 ## 0.3.43
 
 - `CognitoSignIn.idToken()`: the OIDC ID token, kept with the access token and refreshed with it. Pass it to `enrollDeviceSecret(..., idToken:)`.
