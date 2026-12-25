@@ -75,10 +75,13 @@ public enum Notes {
     public struct Beacon: Sendable { public let hash: String; public let height: Int64
         public init(hash: String, height: Int64) { self.hash = hash; self.height = height } }
     public struct Envelope: @unchecked Sendable { public let envelope: [String: Any]; public let noteIds: [String] }
-    /// A note these keys can spend: the published note and its tag.
+    /// A note these keys can spend: the published note and its tag. On a
+    /// committed asset, `opened` is the amount read from the masked amount and
+    /// checked against the commitment, and `blind` its opening.
     public struct Owned: @unchecked Sendable {
         public let note: [String: Any]; public let tag: String
-        public var amount: Int64 { ((note["payload"] as? [String: Any])?["amount"] as? NSNumber)?.int64Value ?? 0 }
+        public var opened: Int64? = nil; public var blind: String? = nil
+        public var amount: Int64 { opened ?? ((note["payload"] as? [String: Any])?["amount"] as? NSNumber)?.int64Value ?? 0 }
         public var noteId: String { note["submission_id"] as? String ?? "" }
     }
     /// An owned note with the keys and address that own it, ready to spend.
@@ -108,10 +111,34 @@ public enum Notes {
 
     private static func amount(_ v: Any?) -> Int64 { (v as? NSNumber)?.int64Value ?? 0 }
 
+    // A committed asset's output also signs its commitment and masked amount.
     public static func outputsHash(_ outputs: [[String: Any]]) -> String {
         sha256Hex(outputs.map { o in
             "\(amount(o["amount"])):\(sha256Hex(str(o, "kem_ct"))):\(str(o, "owner_hash")):\(addressId(o["address"] as? [String: Any] ?? [:]))"
+                + (o["commitment"] != nil ? ":\(str(o, "commitment")):\(str(o, "amount_ct"))" : "")
         }.joined(separator: "\n"))
+    }
+
+    /// A committed asset's note commitment (core `shynotes.AmountCommitment`).
+    public static func amountCommitment(assetId: String, amount: Int64, blindHex: String) -> String {
+        sha256Hex("shynotes-amount-v1\0\(assetId)\0\(amount)\0\(blindHex)")
+    }
+
+    /// The blind and amount mask payer and payee derive from a committed note's KEM shared secret.
+    public static func amountKeys(secret: Data) -> (blind: String, mask: Data) {
+        (hex(sha256(Data("shynotes-blind-v1\0".utf8) + secret)), sha256(Data("shynotes-amount-mask-v1\0".utf8) + secret).prefix(8))
+    }
+
+    static func maskAmount(_ amount: Int64, mask: Data) -> String {
+        var be = UInt64(amount).bigEndian
+        let b = Data(bytes: &be, count: 8)
+        return Data(zip(b, mask).map { $0 ^ $1 }).base64EncodedString()
+    }
+
+    static func unmaskAmount(_ amountCt: String, mask: Data) -> Int64? {
+        guard let b = Data(base64Encoded: amountCt), b.count == 8 else { return nil }
+        let v = zip(b, mask).map { $0 ^ $1 }.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        return v >= 1 && v <= UInt64(Int64.max) ? Int64(v) : nil
     }
 
     /// The 32 bytes the spend keys (pay) and the tenant authority (mint, burn) sign.
@@ -132,14 +159,24 @@ public enum Notes {
         return (r.cipherText, r.sharedSecret)
     }
 
-    /// One output paying `amount` to `address` (the payer's half; the tag goes to the gate, never the ledger).
-    public static func payTo(address: [String: Any], amount: Int64) throws -> [String: Any] {
+    /// One output paying `amount` to `address` (the payer's half; the tag goes
+    /// to the gate, never the ledger). committedAsset: the asset is committed;
+    /// the output also carries the commitment and masked amount the ledger
+    /// keeps, and the blind only the gate sees.
+    public static func payTo(address: [String: Any], amount: Int64, committedAsset: String? = nil) throws -> [String: Any] {
         guard amount >= 1 else { throw Refusal(message: "an amount is a positive integer in the asset's smallest unit") }
         guard let kemPub = Data(hexString: str(address, "kem_pub")), kemPub.count == NoteKeys.kemPublicKeyBytes, str(address, "spend_pub").count == 3904
         else { throw Refusal(message: "not a receive address") }
         let (ct, secret) = try encapsulate(kemPub)
         let t = tag(fromSecret: secret)
-        return ["amount": amount, "kem_ct": ct.base64EncodedString(), "owner_hash": noteOwner(spendPubHex: str(address, "spend_pub"), tagHex: t), "tag": t, "address": address]
+        var out: [String: Any] = ["amount": amount, "kem_ct": ct.base64EncodedString(), "owner_hash": noteOwner(spendPubHex: str(address, "spend_pub"), tagHex: t), "tag": t, "address": address]
+        guard let committedAsset else { return out }
+        guard committedAsset.range(of: "^[a-z0-9][a-z0-9._-]{0,63}$", options: .regularExpression) != nil else { throw Refusal(message: "a committed output names its asset") }
+        let k = amountKeys(secret: secret)
+        out["blind"] = k.blind
+        out["commitment"] = amountCommitment(assetId: committedAsset, amount: amount, blindHex: k.blind)
+        out["amount_ct"] = maskAmount(amount, mask: k.mask)
+        return out
     }
 
     /// The notes in an asset's records these keys can spend (one decapsulation each, on the device).
@@ -148,7 +185,15 @@ public enum Notes {
             guard let ct = Data(base64Encoded: str(note["payload"] as? [String: Any] ?? [:], "kem_ct")), ct.count == NoteKeys.kemCiphertextBytes,
                   let secret = try? keys.decapsulate(ct) else { return nil }
             let t = tag(fromSecret: secret)
-            return str(note, "owner_hash") == noteOwner(spendPubHex: keys.spendPubHex, tagHex: t) ? Owned(note: note, tag: t) : nil
+            guard str(note, "owner_hash") == noteOwner(spendPubHex: keys.spendPubHex, tagHex: t) else { return nil }
+            let payload = note["payload"] as? [String: Any] ?? [:]
+            guard let commitment = payload["commitment"] as? String else { return Owned(note: note, tag: t) }
+            // A committed note: open it; one whose opening doesn't match can't be spent.
+            let assetId = str(records["period"] as? [String: Any] ?? [:], "period_id")
+            let k = amountKeys(secret: secret)
+            guard let opened = unmaskAmount(str(payload, "amount_ct"), mask: k.mask),
+                  amountCommitment(assetId: assetId, amount: opened, blindHex: k.blind) == commitment else { return nil }
+            return Owned(note: note, tag: t, opened: opened, blind: k.blind)
         }
     }
 
@@ -169,7 +214,11 @@ public enum Notes {
     public static func buildPay(tenant: String, assetId: String, beacon: Beacon, spend: [Spendable], outputs: [[String: Any]], burn: String? = nil) throws -> Envelope {
         guard !spend.isEmpty else { throw Refusal(message: "a payment spends at least one note") }
         var d = try base(assetId: assetId, beacon: beacon)
-        d["inputs"] = spend.map { ["note_id": $0.owned.noteId, "tag": $0.owned.tag, "address": $0.address] as [String: Any] }
+        d["inputs"] = spend.map { s -> [String: Any] in
+            var i: [String: Any] = ["note_id": s.owned.noteId, "tag": s.owned.tag, "address": s.address]
+            if let blind = s.owned.blind { i["amount"] = s.owned.amount; i["blind"] = blind }
+            return i
+        }
         d["outputs"] = outputs
         if let burn {
             guard burn.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { throw Refusal(message: "burn is a pending issuance id") }
@@ -197,14 +246,18 @@ public enum Notes {
         return withIds(out)
     }
 
-    /// Picks notes (largest first) to pay `amount` to `payee`, with change to `changeAddress`.
-    public static func planPayment(mine: [Spendable], amount: Int64, payee: [String: Any], changeAddress: [String: Any]) throws -> (spend: [Spendable], outputs: [[String: Any]]) {
+    /// Picks notes (largest first) to pay `amount` to `payee`, with change to
+    /// `changeAddress`. On a committed asset pass committedAsset. A committed
+    /// redemption burns whole notes: pay yourself the exact amount first, then
+    /// burn that note once it is on the ledger.
+    public static func planPayment(mine: [Spendable], amount: Int64, payee: [String: Any], changeAddress: [String: Any],
+                                   committedAsset: String? = nil) throws -> (spend: [Spendable], outputs: [[String: Any]]) {
         guard amount >= 1 else { throw Refusal(message: "an amount is a positive integer") }
         var spend: [Spendable] = []; var total: Int64 = 0
         for m in mine.sorted(by: { $0.owned.amount > $1.owned.amount }) { if total >= amount { break }; spend.append(m); total += m.owned.amount }
         guard total >= amount else { throw Refusal(message: "insufficient funds") }
-        var outputs = [try payTo(address: payee, amount: amount)]
-        if total > amount { outputs.append(try payTo(address: changeAddress, amount: total - amount)) }
+        var outputs = [try payTo(address: payee, amount: amount, committedAsset: committedAsset)]
+        if total > amount { outputs.append(try payTo(address: changeAddress, amount: total - amount, committedAsset: committedAsset)) }
         return (spend, outputs)
     }
 }

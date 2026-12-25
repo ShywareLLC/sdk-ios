@@ -90,4 +90,50 @@ final class NotesTests: XCTestCase {
         XCTAssertNil(store.existing(tenant: "oneway"))
         XCTAssertNil(store.address(tenant: "oneway"))
     }
+
+    // A committed note as the ledger keeps it: commitment, masked amount, KEM ciphertext; no amount.
+    private func publishedCommitted(_ o: [String: Any], _ id: String) -> [String: Any] {
+        ["submission_id": id, "payload": ["commitment": o["commitment"]!, "amount_ct": o["amount_ct"]!, "kem_ct": o["kem_ct"]!], "owner_hash": o["owner_hash"]!]
+    }
+
+    func testCommittedVectorsMatchWebAndAndroid() {
+        let k = Notes.amountKeys(secret: Data(repeating: 7, count: 32))
+        XCTAssertEqual(k.blind, "24c54656130607a65485e8e80bacc660204853047fdeaae1bd0f86429d66a7b8")
+        XCTAssertEqual(Notes.hex(k.mask), "cc847a7b0c5bcbad")
+        XCTAssertEqual(Notes.maskAmount(30, mask: k.mask), "zIR6ewxby7M=")
+        XCTAssertEqual(Notes.unmaskAmount("zIR6ewxby7M=", mask: k.mask), 30)
+        XCTAssertEqual(Notes.amountCommitment(assetId: "usdce", amount: 30, blindHex: k.blind), "5ba7bd98ecebdfcdf20a1fffdbf8406f7ebd9dd3d95f6f2395f1124128e8f926")
+        let a: [String: Any] = ["tenant": "oneway", "kem_pub": String(repeating: "ab", count: 1184), "spend_pub": String(repeating: "cd", count: 1952), "holder": "aG9sZGVy", "sig": "x"]
+        let env: [String: Any] = ["op": "pay", "data": [
+            "scoping_id": "usd", "submission_nonce": String(repeating: "22", count: 32), "beacon_block_hash": String(repeating: "11", count: 32),
+            "inputs": [["note_id": String(repeating: "01", count: 32)]],
+            "outputs": [["amount": 5, "kem_ct": "Y3Q=", "owner_hash": String(repeating: "ee", count: 32), "address": a,
+                         "commitment": String(repeating: "aa", count: 32), "amount_ct": "zIR6ewxby7M="]],
+            "burn": String(repeating: "0b", count: 32)] as [String: Any]]
+        XCTAssertEqual(Notes.hex(Notes.message(tenant: "oneway", envelope: env)), "290d410d26537aef42538b12b90569b56cbc6dd8ce5b876c721b89cba300e922")
+    }
+
+    func testACommittedPayeeOpensItsNoteAndSpendsItWithTheOpening() throws {
+        let alice = NoteKeys(), bob = NoteKeys()
+        let out = try Notes.payTo(address: address(alice), amount: 40, committedAsset: "usdce")
+        XCTAssertEqual(out["commitment"] as? String, Notes.amountCommitment(assetId: "usdce", amount: 40, blindHex: out["blind"] as! String))
+        let records: [String: Any] = ["period": ["period_id": "usdce"], "submissions": [publishedCommitted(out, String(repeating: "01", count: 32))]]
+        let mine = Notes.findMine(records: records, keys: alice)
+        XCTAssertEqual(mine.count, 1)
+        XCTAssertEqual(mine.first?.amount, 40)
+        XCTAssertEqual(mine.first?.blind, out["blind"] as? String)
+        XCTAssertTrue(Notes.findMine(records: records, keys: bob).isEmpty)
+        var forgedNote = publishedCommitted(out, String(repeating: "01", count: 32))
+        var payload = forgedNote["payload"] as! [String: Any]; payload["amount_ct"] = "AAAAAAAAAAE="; forgedNote["payload"] = payload
+        XCTAssertTrue(Notes.findMine(records: ["period": ["period_id": "usdce"], "submissions": [forgedNote]], keys: alice).isEmpty)
+
+        let plan = try Notes.planPayment(mine: mine.map { Notes.Spendable(owned: $0, keys: alice, address: address(alice)) }, amount: 25,
+                                         payee: address(bob), changeAddress: address(alice), committedAsset: "usdce")
+        XCTAssertEqual(plan.outputs.map { ($0["amount"] as? NSNumber)?.int64Value }, [25, 15])
+        XCTAssertTrue(plan.outputs.allSatisfy { $0["commitment"] != nil && $0["amount_ct"] != nil && $0["blind"] != nil })
+        let input = ((try Notes.buildPay(tenant: "oneway", assetId: "usdce", beacon: beacon, spend: plan.spend, outputs: plan.outputs)
+            .envelope["data"] as! [String: Any])["inputs"] as! [[String: Any]])[0]
+        XCTAssertEqual((input["amount"] as? NSNumber)?.int64Value, 40)
+        XCTAssertEqual(input["blind"] as? String, out["blind"] as? String)
+    }
 }
