@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The messages a voter's device signs, matching `ballotrules` in
@@ -17,5 +18,22 @@ public enum BallotSigMessage {
 
     public static func update(nonce: String, pollId: String, choices: [String]) -> Data {
         Data(("update:" + nonce + ":" + pollId + ":" + encodeChoices(choices)).utf8)
+    }
+
+    /// A sealed poll's ballot commitment (core `ballotrules.SealedCommitment`):
+    /// sha256("shyvoting-sealed-v1\0" + poll + "\0" + encoded choices + "\0" + salt), hex.
+    public static func sealedCommitment(pollId: String, choices: [String], saltHex: String) -> String {
+        SHA256.hash(data: Data(("shyvoting-sealed-v1\u{0}" + pollId + "\u{0}" + encodeChoices(choices) + "\u{0}" + saltHex).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// A sealed cast or change: the commitment stands for the choices.
+    public static func sealed(update: Bool, nonce: String, pollId: String, commitment: String) -> Data {
+        Data(((update ? "update:" : "") + nonce + ":" + pollId + ":sealed:" + commitment).utf8)
+    }
+
+    /// Reveals a sealed ballot while its poll is paused.
+    public static func reveal(ballotId: String, pollId: String, choices: [String], saltHex: String) -> Data {
+        Data(("reveal:" + ballotId + ":" + pollId + ":" + encodeChoices(choices) + ":" + saltHex).utf8)
     }
 }

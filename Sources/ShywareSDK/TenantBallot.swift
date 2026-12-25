@@ -20,7 +20,15 @@ import Foundation
 public enum TenantBallot {
     public struct Beacon: Sendable { public let hash: String; public let height: Int64
         public init(hash: String, height: Int64) { self.hash = hash; self.height = height } }
-    public struct Ballot: @unchecked Sendable { public let envelope: [String: Any]; public let submissionId: String }
+    /// What a sealed ballot must keep with its poll key to reveal it once the poll is paused.
+    public struct Sealed: Sendable, Equatable, Codable {
+        public let choices: [String]; public let salt: String; public let commitment: String
+        public init(choices: [String], salt: String, commitment: String) { self.choices = choices; self.salt = salt; self.commitment = commitment }
+    }
+    public struct Ballot: @unchecked Sendable {
+        public let envelope: [String: Any]; public let submissionId: String; public let sealed: Sealed?
+        public init(envelope: [String: Any], submissionId: String, sealed: Sealed? = nil) { self.envelope = envelope; self.submissionId = submissionId; self.sealed = sealed }
+    }
 
     public static func scope(tenant: String, pollId: String) throws -> String {
         guard tenant.range(of: "^[a-z0-9][a-z0-9_-]{0,62}$", options: .regularExpression) != nil,
@@ -55,25 +63,58 @@ public enum TenantBallot {
         return d
     }
 
-    /// A new ballot (type 2).
-    public static func cast(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String]) throws -> Ballot {
+    // A sealed poll's commitment and salt for these choices (none for a withdrawal).
+    private static func seal(pollId: String, choices: [String]) -> Sealed? {
+        guard !choices.isEmpty else { return nil }
+        let salt = nonce()
+        return Sealed(choices: choices, salt: salt, commitment: BallotSigMessage.sealedCommitment(pollId: pollId, choices: choices, saltHex: salt))
+    }
+
+    /// A new ballot (type 2). sealed: the poll is sealed; the envelope carries
+    /// only the commitment, and the result's `sealed` must be kept with the
+    /// poll's key to `reveal` the ballot once the poll is paused.
+    public static func cast(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String],
+                            sealed: Bool = false) throws -> Ballot {
         guard !choices.isEmpty else { throw EnrollmentRefusal(status: 0, code: nil, message: "choices are required") }
         let n = nonce()
-        var d = try base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon,
-                         msg: BallotSigMessage.cast(nonce: n, pollId: pollId, choices: choices))
-        d["submission_nonce"] = n; d["choices"] = choices
-        return Ballot(envelope: ["type": 2, "data": d], submissionId: submissionId(beaconHashHex: beacon.hash.lowercased(), nonceHex: n))
+        let s = sealed ? seal(pollId: pollId, choices: choices) : nil
+        let msg = s.map { BallotSigMessage.sealed(update: false, nonce: n, pollId: pollId, commitment: $0.commitment) }
+            ?? BallotSigMessage.cast(nonce: n, pollId: pollId, choices: choices)
+        var d = try base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon, msg: msg)
+        d["submission_nonce"] = n; d["choices"] = sealed ? [String]() : choices
+        if let s { d["commitment"] = s.commitment }
+        return Ballot(envelope: ["type": 2, "data": d], submissionId: submissionId(beaconHashHex: beacon.hash.lowercased(), nonceHex: n), sealed: s)
     }
 
     /// An update (type 6) of oldSubmissionId; empty choices withdraw. recoveryAuthorization: the enclave's identity approval and the RA's co-signature, after an erase.
     public static func change(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String],
-                              oldSubmissionId: String, recoveryAuthorization: [String: Any]? = nil) throws -> Ballot {
+                              oldSubmissionId: String, recoveryAuthorization: [String: Any]? = nil, sealed: Bool = false) throws -> Ballot {
         let n = nonce()
-        var d = try base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon,
-                         msg: BallotSigMessage.update(nonce: n, pollId: pollId, choices: choices))
-        d["old_submission_id"] = oldSubmissionId; d["new_submission_nonce"] = n; d["new_choices"] = choices
+        let s = sealed ? seal(pollId: pollId, choices: choices) : nil
+        let msg = s.map { BallotSigMessage.sealed(update: true, nonce: n, pollId: pollId, commitment: $0.commitment) }
+            ?? BallotSigMessage.update(nonce: n, pollId: pollId, choices: sealed ? [] : choices)
+        var d = try base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon, msg: msg)
+        d["old_submission_id"] = oldSubmissionId; d["new_submission_nonce"] = n; d["new_choices"] = sealed ? [String]() : choices
+        if let s { d["commitment"] = s.commitment }
         if let recoveryAuthorization { d["recovery_authorization"] = recoveryAuthorization }
-        return Ballot(envelope: ["type": 6, "data": d], submissionId: submissionId(beaconHashHex: beacon.hash.lowercased(), nonceHex: n))
+        return Ballot(envelope: ["type": 6, "data": d], submissionId: submissionId(beaconHashHex: beacon.hash.lowercased(), nonceHex: n), sealed: s)
+    }
+
+    /// Reveals a sealed ballot while its poll is paused (type 8), with the key,
+    /// choices and salt the cast kept. The ballot keeps its id; the beacon and
+    /// nonce only satisfy the queue's envelope shape.
+    public static func reveal(pollId: String, key: VoterKey, beacon: Beacon, ballotId: String, sealed: Sealed) throws -> Ballot {
+        let hex32 = "^[0-9a-f]{64}$"
+        guard ballotId.range(of: hex32, options: .regularExpression) != nil, sealed.salt.range(of: hex32, options: .regularExpression) != nil,
+              !sealed.choices.isEmpty
+        else { throw EnrollmentRefusal(status: 0, code: nil, message: "a reveal needs the ballot id, its choices and its salt") }
+        let sig = try key.signature(for: BallotSigMessage.reveal(ballotId: ballotId, pollId: pollId, choices: sealed.choices, saltHex: sealed.salt))
+        let d: [String: Any] = [
+            "scoping_id": pollId, "old_submission_id": ballotId, "choices": sealed.choices, "salt": sealed.salt,
+            "voter_pub_key": pubHex(key), "voter_sig": sig.base64EncodedString(), "submission_nonce": nonce(),
+            "beacon_block_hash": beacon.hash.lowercased(), "beacon_block_height": beacon.height,
+        ]
+        return Ballot(envelope: ["type": 8, "data": d], submissionId: ballotId)
     }
 
     /// The signed body for the server's POST <ledger>/recovery/target.
