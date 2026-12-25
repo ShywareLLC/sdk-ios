@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.42
+
+- `TenantEnrollmentClient.enrollDeviceSecret(..., idToken:)`: the account's sign-in ID token, which the enclave requires for tenants whose manifest names `auth.oidc`.
+
 ## 0.3.21
 
 - `ShyConfig` decodes manifests that leave out fields the shyconfig schema makes optional: `api.requires_auth` (false), `identity.mode` (""), `identity.kyc_required` (false) and the whole `receipts` block (`ReceiptsConfig()`). bigglom's manifest failed to load before.

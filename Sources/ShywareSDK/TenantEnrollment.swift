@@ -139,8 +139,12 @@ public actor TenantEnrollmentClient {
 
     /// Trades an approved Didit session, once, for this device's credential.
     /// `userId` is the id the tenant's server opened the session for (e.g. "bigglom:<uid>").
-    public func enrollDeviceSecret(sessionId: String, userId: String, enrollmentSecretHex: String) async throws -> DiditDevice {
-        let out = try await post("/device-secret/enroll", ["session_id": sessionId, "user_id": userId, "enrollment_secret": enrollmentSecretHex])
+    /// `idToken`: the account's sign-in ID token, required when the tenant's manifest names a
+    /// sign-in (auth.oidc); the enclave checks its subject is the account in `userId` (403 account_unproven).
+    public func enrollDeviceSecret(sessionId: String, userId: String, enrollmentSecretHex: String, idToken: String? = nil) async throws -> DiditDevice {
+        var body = ["session_id": sessionId, "user_id": userId, "enrollment_secret": enrollmentSecretHex]
+        if let idToken, !idToken.isEmpty { body["id_token"] = idToken }
+        let out = try await post("/device-secret/enroll", body)
         guard let deviceId = out["device_id"] as? String, let secret = out["secret_hex"] as? String, let identity = out["identity_key_hex"] as? String,
               Data(hexString: secret)?.count == 32, Data(hexString: identity)?.count == 32
         else { throw EnrollmentRefusal(status: 200, code: nil, message: "unexpected enrollment response") }
