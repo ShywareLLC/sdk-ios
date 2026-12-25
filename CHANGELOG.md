@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.43
+
+- `CognitoSignIn.idToken()`: the OIDC ID token, kept with the access token and refreshed with it. Pass it to `enrollDeviceSecret(..., idToken:)`.
+
 ## 0.3.42
 
 - `TenantEnrollmentClient.enrollDeviceSecret(..., idToken:)`: the account's sign-in ID token, which the enclave requires for tenants whose manifest names `auth.oidc`.

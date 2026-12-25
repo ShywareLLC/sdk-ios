@@ -52,6 +52,7 @@ public final class CognitoSignIn: @unchecked Sendable {
 
     private struct Tokens: Codable {
         var accessToken: String
+        var idToken: String?
         var refreshToken: String?
         var expiresAt: Date
     }
@@ -107,6 +108,14 @@ public final class CognitoSignIn: @unchecked Sendable {
         return self.tokens!.accessToken
     }
 
+    /// A current OIDC ID token (aud = this app client), refreshed with the access token. The
+    /// enclave takes it, never the access token, as proof of the account at device enrollment.
+    public func idToken() async throws -> String {
+        _ = try await accessToken()
+        guard let id = tokens?.idToken else { throw CognitoError.signedOut }
+        return id
+    }
+
     public func authHeaders() async throws -> [String: String] {
         ["Authorization": "Bearer \(try await accessToken())"]
     }
@@ -132,7 +141,7 @@ public final class CognitoSignIn: @unchecked Sendable {
             throw CognitoError.token(json["error"] as? String ?? "HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
         }
         let expiresIn = json["expires_in"] as? Double ?? 3600
-        let next = Tokens(accessToken: access, refreshToken: json["refresh_token"] as? String ?? tokens?.refreshToken,
+        let next = Tokens(accessToken: access, idToken: json["id_token"] as? String ?? tokens?.idToken, refreshToken: json["refresh_token"] as? String ?? tokens?.refreshToken,
                           expiresAt: Date().addingTimeInterval(expiresIn))
         tokens = next
         isSignedIn = true
