@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.46
+
+- Removed `CognitoSignIn` and `CognitoConfig`: a consumer app's sign-in is its own login, not Shyware's. Consumer apps use their own sign-in page (`Consumers/shared/mobile/ios` `AppSignIn` in the monorepo).
+
 ## 0.3.45
 
 - `ChatMessage` has a public initializer (apps show their own queued message before the gate publishes it).
