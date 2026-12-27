@@ -113,6 +113,9 @@ public class KeychainVoterKeyStore {
         self.service = "com.comission.shyware.\(appId).voterkeys\(scope)"
     }
 
+    /// One core's keys under its own Keychain service (ScopeKeys).
+    init(service: String) { self.service = service }
+
     /// Returns the existing per-poll keypair if one was already generated
     /// for this poll, or generates, persists, and returns a new one.
     /// Callers should always go through this rather than constructing their

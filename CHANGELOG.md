@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.49
+
+- `ScopeKeys`: every core's device keys in one program (Thumbprint's voter keys, generalized; the twin of sdk-android 0.4.23's `ScopeKeys`). One key per scope, write-only by default, kept with the read cache, one read-cache switch per account across every core, and the wipe covers every core. `VotingClient` uses it with core "voting" and Thumbprint's Keychain items unchanged. `ShywareWipe` erases the other cores' keys too.
+
 ## 0.3.48
 
 - `CamClient` takes `streamKey` and never makes or keeps a stream key: `EnclaveStreamKeys` re-derives each creator stream's seed from the sign-in (POST /cam/stream-key, sealed with Oblivious HTTP). `register` returns the stream's nonce instead of a seed; `writer(channelId:streamId:streamNonce:kind:)` re-derives the key from it.

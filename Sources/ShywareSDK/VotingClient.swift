@@ -102,7 +102,8 @@ public actor VotingClient {
         await DevicePresence.assess(restrictedRegions: regions, allowPrompt: prompt)
     }
     private var sessionReceipts: [String: BallotReceipt] = [:]
-    private var sessionVoterKeys: [String: VoterKey] = [:]
+    /// This account's poll keys: the shared ScopeKeys (core "voting").
+    private let scopeKeys: ScopeKeys
 
     /// Operator-pushed posture. Fetched from `deployment.posture_endpoint` on init.
     /// Wins over user preference, runtime fallbacks, and manifest default.
@@ -159,6 +160,8 @@ public actor VotingClient {
         // Earlier releases kept ballot receipts in the Keychain; erase them.
         self.receiptStore.deleteAll()
         self.voterKeyStore = KeychainVoterKeyStore(appId: manifest.app.id, storageScope: storageScope)
+        let persist = manifest.receipts.localKeyPersistence
+        self.scopeKeys = ScopeKeys(appId: manifest.app.id, storageScope: storageScope, core: "voting", persistByDefault: { persist })
         self.session = session
         self.assertionProvider = assertionProvider
         self.firebaseIDTokenProvider = firebaseIDTokenProvider
@@ -492,7 +495,7 @@ public actor VotingClient {
     /// public ledger like anyone's.
     public func findMyBallot(pollId: String) async throws -> VoteRecord? {
         if effectivePosture().writeOnly { return nil }
-        if let key = try sessionVoterKeys[pollId] ?? voterKeyStore.existingKey(forPollId: pollId),
+        if let key = scopeKeys.existing(pollId),
            let mine = Self.ownBallot(in: try await getVotes(pollId), publicKeyHex: Self.hex(key.publicKey.rawRepresentation), pollId: pollId) {
             return mine
         }
@@ -1124,7 +1127,7 @@ public actor VotingClient {
         await stopCoverTraffic()
         voteRecoverySessions.removeAll()
         sessionReceipts.removeAll()
-        sessionVoterKeys.removeAll()
+        scopeKeys.clearSession()
         if deletePersisted {
             receiptStore.deleteAll()
             voterKeyStore.deleteAll()
@@ -1158,38 +1161,21 @@ public actor VotingClient {
     /// authority. The person's choice, kept in the Keychain; without one,
     /// the manifest's receipts.local_key_persistence (default off). The
     /// panic wipe (ShywareWipe.erase) removes the choice with the keys.
-    public var readCache: Bool {
-        switch voterKeyStore.data(account: KeychainVoterKeyStore.readCacheAccount).map({ String(decoding: $0, as: UTF8.self) }) {
-        case "on": return true
-        case "off": return false
-        default: return manifest.receipts.localKeyPersistence
-        }
-    }
+    public var readCache: Bool { scopeKeys.readCache }
 
-    /// Turns the read cache on or off. On: this session's keys and every
-    /// later key are kept (never under a write-only posture). Off is the
-    /// wipe: every poll key this device holds, in the Keychain or in memory,
-    /// is erased and the device is write-only again; the device's enclave
-    /// enrollment and vote-share grant key stay. A vote cast before stays on the ledger, and
-    /// findMyBallot finds it again through the reconciled read.
+    /// Turns the read cache on or off (ScopeKeys.setReadCache). On: this
+    /// session's keys and every later key are kept (never under a write-only
+    /// posture). Off is the wipe: every key this account holds, in every
+    /// core, is erased and the device is write-only again; the device's
+    /// enclave enrollment and vote-share grant key stay. A vote cast before
+    /// stays on the ledger, and findMyBallot finds it again through the
+    /// reconciled read.
     public func setReadCache(_ enabled: Bool) throws {
-        try voterKeyStore.saveData(Data((enabled ? "on" : "off").utf8), account: KeychainVoterKeyStore.readCacheAccount)
-        if enabled {
-            guard !effectivePosture().writeOnly else { return }
-            for (pollId, key) in sessionVoterKeys { try voterKeyStore.store(key, forPollId: pollId) }
-        } else {
-            voterKeyStore.ledgerPollIds().forEach { voterKeyStore.deleteKey(forPollId: $0) }
-            sessionVoterKeys.removeAll()
-        }
+        try scopeKeys.setReadCache(enabled, keep: !effectivePosture().writeOnly)
     }
 
     private func voterKey(for pollId: String) throws -> VoterKey {
-        if readCache && !effectivePosture().writeOnly { return try voterKeyStore.keypair(forPollId: pollId) }
-        if let key = sessionVoterKeys[pollId] { return key }
-        // Reuse an existing key to preserve enclave retry authorization, without a new write.
-        let key = try voterKeyStore.existingKey(forPollId: pollId) ?? VoterKey()
-        sessionVoterKeys[pollId] = key
-        return key
+        try scopeKeys.keyFor(pollId, keepAllowed: !effectivePosture().writeOnly)
     }
 
     // MARK: - HTTP

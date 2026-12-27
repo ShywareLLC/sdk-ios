@@ -55,6 +55,7 @@ public enum ShywareWipe {
         let scopes: [String?] = [nil] + storageScopes.map { Optional($0) }
         await record("receipts") { scopes.forEach { KeychainReceiptStore(appId: appId, storageScope: $0).deleteAll() } }
         await record("voter keys") { scopes.forEach { KeychainVoterKeyStore(appId: appId, storageScope: $0).deleteAll() } }
+        await record("scope keys") { scopes.forEach { scope in ScopeKeys.cores.forEach { KeychainVoterKeyStore(service: ScopeKeys.service(appId: appId, storageScope: scope, core: $0)).deleteAll() } } }
         await record("person secret") { KeychainPersonSecretStore(appId: appId).wipeAll() }
         await record("enrollment secret") {
             let status = SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: EnrollmentSecretStore.service] as CFDictionary)
