@@ -284,6 +284,16 @@ public actor CamClient {
         return list.compactMap(ShycamCrypto.Record.init)
     }
 
+    /// Every stream registered in a channel (the public List 1 ids), for a new device to ask the
+    /// enclave which are its own (TenantEnrollmentClient.entryOwner).
+    public func streamIds(_ channelId: String) async throws -> [String] {
+        let o = try await object("/records/\(enc(channelId))")
+        let records: [String: Any]?
+        if let s = o["records"] as? String { records = (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any] }
+        else { records = o["records"] as? [String: Any] }
+        return ((records?["submissions"] as? [[String: Any]]) ?? []).compactMap { $0["submission_id"] as? String }
+    }
+
     /// Registers a new stream in a creator channel: this device's cam key for it, enrolled for the
     /// stream's own id, queued for the gate.
     public func register(channelId: String, kind: String = "live") async throws -> Registered {

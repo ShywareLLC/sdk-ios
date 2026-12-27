@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.51
+
+- `TenantEnrollmentClient.entryOwner(device:devicePubHex:scope:ledger:submissionIds:)`: the enclave's statement, per entry, that a cam stream or chat message is this Didit holder's (POST /entry/owner, up to 256 ids), so a new phone finds its own with a fresh scan and nothing stored. `EntryOwnership.json` is what a tenant server's route takes.
+- `CamClient.streamIds(_:)`: a channel's registered stream ids (the public List 1), to ask the enclave about.
+
 ## 0.3.50
 
 - Per-entry enrollments name the entry: `Messenger.send` and `CamClient.register` pick the submission nonce first and enroll the message or stream for its own public id, so a fresh sign-in or Didit scan proves ownership later (the enclave's POST /entry/owner). `MessengerCrypto.envelope` and `ShycamCrypto.registration` take `nonceHex`.

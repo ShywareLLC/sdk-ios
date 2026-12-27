@@ -163,6 +163,24 @@ public actor TenantEnrollmentClient {
         return try attestation(from: try await post("/attest", body))
     }
 
+    /// The enclave's statement, per entry, that it is this Didit holder's (POST /entry/owner), for
+    /// entries enrolled over their own id (cam streams, chat messages): a new phone finds its own
+    /// with a fresh scan and nothing stored. Up to 256 ids; entries not theirs are left out. Each
+    /// statement is signed for 5 minutes, for a tenant server to check (adapters/server/entryOwner).
+    public func entryOwner(device: DiditDevice, devicePubHex: String, scope: String, ledger: String, submissionIds: [String]) async throws -> [EntryOwnership] {
+        guard !submissionIds.isEmpty, submissionIds.count <= 256,
+              submissionIds.allSatisfy({ $0.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil })
+        else { throw EnrollmentRefusal(status: 0, code: nil, message: "submission ids must be 32 bytes of hex (at most 256)") }
+        var body: [String: Any] = try TenantEnrollment.deviceProof(device: device, devicePubHex: devicePubHex, scope: scope)
+        body["ledger"] = ledger; body["scope"] = scope; body["voter_pub_key"] = devicePubHex; body["submission_ids"] = submissionIds
+        let (status, out) = try await postRaw("/entry/owner", body)
+        guard (200..<300).contains(status) else { throw refusal(status, out) }
+        return ((out["owned"] as? [[String: Any]]) ?? []).compactMap { o in
+            guard let id = o["submission_id"] as? String, let st = o["statement"] as? String, let sig = o["signature"] as? String else { return nil }
+            return EntryOwnership(submissionId: id, statement: st, signature: sig)
+        }
+    }
+
     /// Asks the enclave for a proof request for one scope (identus tenants).
     /// - Returns: the presentation id and the DIDComm out-of-band request for the holder.
     public func requestPresentation(ledger: String, scope: String, devicePubHex: String) async throws -> (presentationId: String, invitationURL: String) {
@@ -241,6 +259,16 @@ public actor TenantEnrollmentClient {
     private func refusal(_ status: Int, _ out: [String: Any]) -> EnrollmentRefusal {
         EnrollmentRefusal(status: status, code: out["code"] as? String, message: out["error"] as? String ?? "Enclave HTTP \(status)")
     }
+}
+
+/// One entry the enclave says is the holder's: its statement and signature, as a tenant server takes them.
+public struct EntryOwnership: Sendable, Equatable {
+    public let submissionId: String, statement: String, signature: String
+    public init(submissionId: String, statement: String, signature: String) {
+        self.submissionId = submissionId; self.statement = statement; self.signature = signature
+    }
+    /// {submission_id, statement, signature}, the JSON a tenant server's media or listing route takes.
+    public var json: [String: String] { ["submission_id": submissionId, "statement": statement, "signature": signature] }
 }
 
 /// The device's half of the tenant server's credential routes
