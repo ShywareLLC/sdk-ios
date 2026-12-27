@@ -228,25 +228,25 @@ public enum ShycamCrypto {
 
 /// A creator channel's device side, through the consumer's server (twoListRoutes core "cam" at apiBase,
 /// e.g. https://pass.contact/api/cam). enroll(scope, devicePubHex, streamNonce) returns the enclave's
-/// enrollment for one stream: TenantEnrollment.attestScope(..., streamNonce:) on Didit tenants.
+/// enrollment for one stream: TenantEnrollment.attestScope(..., streamNonce:) on Didit tenants, where
+/// streamNonce is the stream's own public id. `keys`: this account's cam keys (``ScopeKeys`` core "cam"),
+/// one per stream, scope "<channel>/<streamId>": write-only by default, kept with the read cache.
+/// Ownership never needs the key: a fresh Didit scan or sign-in proves it (POST /entry/owner).
 public actor CamClient {
-    /// A registered stream: keep streamNonce until its records are written (the key is re-derived from it).
-    public struct Registered: Sendable, Equatable { public let streamId: String, streamNonce: String, kind: String }
+    /// A registered stream: nothing to keep but its id.
+    public struct Registered: Sendable, Equatable { public let streamId: String, kind: String }
 
     private let tenant: String, chainId: String, root: String
     private let enroll: @Sendable (_ scope: String, _ devicePubHex: String, _ streamNonce: String) async throws -> ScopeAttestation
-    private let streamKey: @Sendable (_ channelId: String, _ streamNonce: String) async throws -> String
+    private let keys: ScopeKeys
     private let session: URLSession
 
-    /// `streamKey(channelId, streamNonce)` returns the stream key's seed (hex), re-derived by the enclave
-    /// from the sign-in (``EnclaveStreamKeys``): no key is made or kept on the device.
     public init(tenant: String, chainId: String, apiBase: String,
                 enroll: @escaping @Sendable (_ scope: String, _ devicePubHex: String, _ streamNonce: String) async throws -> ScopeAttestation,
-                streamKey: @escaping @Sendable (_ channelId: String, _ streamNonce: String) async throws -> String,
-                session: URLSession = .shared) {
+                keys: ScopeKeys, session: URLSession = .shared) {
         self.tenant = tenant; self.chainId = chainId
         self.root = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
-        self.enroll = enroll; self.streamKey = streamKey; self.session = session
+        self.enroll = enroll; self.keys = keys; self.session = session
     }
 
     private func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? s }
@@ -284,26 +284,27 @@ public actor CamClient {
         return list.compactMap(ShycamCrypto.Record.init)
     }
 
-    /// Registers a new stream in a creator channel: its key re-derived by the enclave for this stream alone,
-    /// enrolled, queued for the gate. Keep the returned streamNonce until the records are written.
+    /// Registers a new stream in a creator channel: this device's cam key for it, enrolled for the
+    /// stream's own id, queued for the gate.
     public func register(channelId: String, kind: String = "live") async throws -> Registered {
         guard ShycamCrypto.isChannel(channelId), ShycamCrypto.kinds.contains(kind) else { throw ShycamError("a channel id and a kind are required") }
-        let streamNonce = MessengerCrypto.randomHex()
-        let key = try VoterKey(rawRepresentation: ShycamCrypto.bytes(hex: try await streamKey(channelId, streamNonce)))
-        let enrollment = try await enroll("\(tenant)/cam/\(channelId)", key.publicKeyHex, streamNonce)
         let b = try await object("/beacon")
         guard let hash = b["hash"] as? String else { throw ShycamError("no beacon") }
         let height = (b["height"] as? NSNumber)?.int64Value ?? Int64(b["height"] as? String ?? "") ?? 0
+        let nonce = MessengerCrypto.randomHex()
+        let streamId = TenantBallot.submissionId(beaconHashHex: hash.lowercased(), nonceHex: nonce)
+        let key = try keys.keyFor("\(channelId)/\(streamId)")
+        let enrollment = try await enroll("\(tenant)/cam/\(channelId)", key.publicKeyHex, streamId)
         let env = try ShycamCrypto.registration(tenant: tenant, channelId: channelId, key: key, enrollment: enrollment,
-                                                beacon: TenantBallot.Beacon(hash: hash, height: height), kind: kind)
+                                                beacon: TenantBallot.Beacon(hash: hash, height: height), kind: kind, nonceHex: nonce)
         _ = try await call("/submit", body: try JSONSerialization.data(withJSONObject: env.envelope))
-        return Registered(streamId: env.submissionId, streamNonce: streamNonce, kind: kind)
+        return Registered(streamId: env.submissionId, kind: kind)
     }
 
-    /// A record signer for a registered stream, its key re-derived from the nonce, resuming from the ledger's head if it has one.
-    public func writer(channelId: String, streamId: String, streamNonce: String, kind: String = "live") async throws -> ShycamCrypto.RecordSigner {
+    /// A record signer for a registered stream, with this device's key for it, resuming from the ledger's head if it has one.
+    public func writer(channelId: String, streamId: String, kind: String = "live") async throws -> ShycamCrypto.RecordSigner {
         let head = try? await stream(channelId, streamId)
-        let key = try VoterKey(rawRepresentation: ShycamCrypto.bytes(hex: try await streamKey(channelId, streamNonce)))
+        guard let key = keys.existing("\(channelId)/\(streamId)") else { throw ShycamError("this device holds no key for that stream") }
         return try ShycamCrypto.RecordSigner(chainId: chainId, tenant: tenant, channelId: channelId, streamId: streamId, key: key,
                                              source: "creator", kind: head?.kind ?? kind, head: head)
     }
@@ -312,38 +313,3 @@ public actor CamClient {
     public func append(_ record: ShycamCrypto.Signed) async throws { _ = try await call("/append", body: Data(record.txJSON.utf8)) }
 }
 
-/// A creator stream's key seed, re-derived by the enclave from the sign-in (POST /cam/stream-key), sealed with
-/// Oblivious HTTP so the edge sees neither the ID token nor the key. Pass ``key(channelId:streamNonce:)`` as
-/// ``CamClient``'s `streamKey`.
-public struct EnclaveStreamKeys: Sendable {
-    public let tenant: String, ledger: String, gateBase: String
-    private let config: Data
-    private let idToken: @Sendable () async throws -> String
-    private let session: URLSession
-
-    /// `ohttpConfigsHex`: the enclave's pinned key configurations (shyconfig identity.attestation_service_ohttp_key_configs_hex).
-    public init(tenant: String, ledger: String, gateBase: String, ohttpConfigsHex: [String],
-                idToken: @escaping @Sendable () async throws -> String, session: URLSession = .shared) throws {
-        guard let config = ObliviousHTTP.preferredConfig(ohttpConfigsHex.map { ShycamCrypto.bytes(hex: $0) }) else {
-            throw ShycamError("the enclave's pinned key configurations are required")
-        }
-        self.tenant = tenant; self.ledger = ledger
-        self.gateBase = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
-        self.config = config; self.idToken = idToken; self.session = session
-    }
-
-    public func key(channelId: String, streamNonce: String) async throws -> String {
-        guard let url = URL(string: gateBase + "/cam/stream-key"), let gateway = URL(string: gateBase + "/ohttp") else { throw ShycamError("bad enclave URL") }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["ledger": ledger, "tenant": tenant, "channel_id": channelId,
-                                                                   "stream_nonce": streamNonce, "id_token": try await idToken()])
-        let (data, response) = try await ObliviousHTTP.send(req, config: config, gateway: gateway, session: session)
-        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        guard response.statusCode == 200, let seed = obj?["seed"] as? String, seed.count == 64 else {
-            throw ShycamError((obj?["error"] as? String) ?? "HTTP \(response.statusCode)", status: response.statusCode)
-        }
-        return seed
-    }
-}

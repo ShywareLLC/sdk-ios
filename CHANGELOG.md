@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.50
+
+- Per-entry enrollments name the entry: `Messenger.send` and `CamClient.register` pick the submission nonce first and enroll the message or stream for its own public id, so a fresh sign-in or Didit scan proves ownership later (the enclave's POST /entry/owner). `MessengerCrypto.envelope` and `ShycamCrypto.registration` take `nonceHex`.
+- `CamClient` takes the shared cam keys (`ScopeKeys` core "cam", scope "<channel>/<streamId>"); `Registered` is `{streamId, kind}` and `writer(channelId:streamId:kind:)` needs no nonce. `EnclaveStreamKeys` is removed.
+
 ## 0.3.49
 
 - `ScopeKeys`: every core's device keys in one program (Thumbprint's voter keys, generalized; the twin of sdk-android 0.4.23's `ScopeKeys`). One key per scope, write-only by default, kept with the read cache, one read-cache switch per account across every core, and the wipe covers every core. `VotingClient` uses it with core "voting" and Thumbprint's Keychain items unchanged. `ShywareWipe` erases the other cores' keys too.

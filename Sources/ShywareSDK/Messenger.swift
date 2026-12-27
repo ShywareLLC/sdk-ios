@@ -55,11 +55,12 @@ public enum MessengerCrypto {
 
     /// One two-list write: op "submit" (with payloadJSON) or "withdraw" (with oldSubmissionId).
     public static func envelope(op: String, tenant: String, conversationId: String, key: VoterKey, enrollment: ScopeAttestation,
-                                beacon: TenantBallot.Beacon, payloadJSON: String? = nil, oldSubmissionId: String? = nil) throws -> Envelope {
+                                beacon: TenantBallot.Beacon, payloadJSON: String? = nil, oldSubmissionId: String? = nil,
+                                nonceHex: String? = nil) throws -> Envelope {
         guard op == "submit" || op == "withdraw", (op == "submit") == (payloadJSON != nil),
               op == "submit" || oldSubmissionId?.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
         else { throw EnrollmentRefusal(status: 0, code: nil, message: "submit carries a payload; withdraw names oldSubmissionId") }
-        let nonce = randomHex()
+        let nonce = nonceHex ?? randomHex()
         let beaconHash = beacon.hash.lowercased()
         let sig = try key.signature(for: Data(deviceMessage(op: op, nonceHex: nonce, scope: scope(tenant: tenant, conversationId: conversationId),
                                                             payloadJSON: payloadJSON).utf8))
@@ -249,7 +250,11 @@ public actor Messenger {
         else { throw MessengerError(status: 0, code: nil, message: "A message is 1 to 16 KiB of text") }
         let convKey = try await keyOf(conversationId)
         let device = VoterKey()
-        let enrollment = try await enroll(conversationId, device, nonce: MessengerCrypto.randomHex())
+        // Enrolled for the message's own public id, so the same sign-in
+        // recomputes its identity on any device (POST /entry/owner).
+        let b = try await beacon()
+        let nonce = MessengerCrypto.randomHex()
+        let enrollment = try await enroll(conversationId, device, nonce: TenantBallot.submissionId(beaconHashHex: b.hash.lowercased(), nonceHex: nonce))
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let at = formatter.string(from: Date())
@@ -257,7 +262,7 @@ public actor Messenger {
         let payload = try MessengerCrypto.seal(key: convKey, scope: scope, message: ["text": text, "from": String(from.prefix(80)), "at": at])
         let payloadJSON = String(decoding: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), as: UTF8.self)
         let env = try MessengerCrypto.envelope(op: "submit", tenant: tenant, conversationId: conversationId, key: device, enrollment: enrollment,
-                                               beacon: try await beacon(), payloadJSON: payloadJSON)
+                                               beacon: b, payloadJSON: payloadJSON, nonceHex: nonce)
         _ = try await call("POST", "\(root)/ledger/submit", env.envelope, auth: false)
         let kept = keep ? KeptMessage(submissionId: env.submissionId, seedHex: MessengerCrypto.hex(device.rawRepresentation),
                                       identityHash: enrollment.identityHash, signatureHex: enrollment.signatureHex) : nil

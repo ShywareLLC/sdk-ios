@@ -71,10 +71,11 @@ final class ShycamTests: XCTestCase {
                                                      for: Data(MessengerCrypto.deviceMessage(op: "submit", nonceHex: h32("nonce"), scope: "pass/cam/live", payloadJSON: payloadJSON).utf8)))
     }
 
-    func testEnclaveStreamKeysNeedThePinnedConfigs() {
-        XCTAssertThrowsError(try EnclaveStreamKeys(tenant: "pass", ledger: "community", gateBase: "https://gate.example",
-                                                   ohttpConfigsHex: [], idToken: { "t" }))
-        XCTAssertNoThrow(try EnclaveStreamKeys(tenant: "pass", ledger: "community", gateBase: "https://gate.example/",
-                                               ohttpConfigsHex: ["010020b536490881a857c7ddc4c1bf41638a9915e11b6c3ac70860b765211f36a0d119000400010001"], idToken: { "t" }))
+    func testAStreamKeyComesFromTheSharedCamKeys() throws {
+        let keys = ScopeKeys(appId: "shycam-test-\(UUID().uuidString.prefix(8))", core: "cam")
+        let k = try keys.keyFor("live/\(h32("s"))")
+        XCTAssertEqual(keys.existing("live/\(h32("s"))")?.publicKeyHex, k.publicKeyHex)
+        XCTAssertFalse(keys.isStored("live/\(h32("s"))"), "write-only by default")
+        keys.clearSession()
     }
 }
