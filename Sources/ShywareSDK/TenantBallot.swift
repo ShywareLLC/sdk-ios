@@ -136,13 +136,16 @@ public enum TenantBallot {
         // sealed: the ballot recommits under the new key, which then owns it; keep the result's `sealed` to reveal it.
         let draft = try change(pollId: pollId, key: key, enrollment: enrollment, beacon: try await org.beacon(), choices: choices, oldSubmissionId: old, sealed: sealed)
         var d = draft.envelope["data"] as! [String: Any]
-        let approval = try await enclave.authorizeRecovery(ledger: ledger, tenant: tenant, device: device, data: [
+        var request: [String: Any] = [
             "scoping_id": pollId, "identity_hash": enrollment.identityHash, "old_submission_id": old, "voter_pub_key": pubHex(key),
             "new_submission_nonce": d["new_submission_nonce"] as! String, "new_choices": d["new_choices"] as? [String] ?? [],
-        ])
+        ]
+        if let commitment = d["commitment"] as? String { request["commitment"] = commitment }
+        let approval = try await enclave.authorizeRecovery(ledger: ledger, tenant: tenant, device: device, data: request)
         var auth = approval
         let co = try await org.cosignRecovery(approval)
         auth["reconciliation_signature"] = co["reconciliation_signature"]
+        if let chain = co["chain_reconciliation_signature"] { auth["chain_reconciliation_signature"] = chain }
         d["recovery_authorization"] = auth
         let envelope: [String: Any] = ["type": 6, "data": d]
         _ = try await org.submitBallot(envelope)
