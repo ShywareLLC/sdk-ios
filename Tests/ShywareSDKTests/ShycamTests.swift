@@ -56,6 +56,18 @@ final class ShycamTests: XCTestCase {
         XCTAssertThrowsError(try upload.next(segmentHashes: [segs[0]], startMs: 0, endMs: 1))
     }
 
+    func testAnUploadSignedAtRegistrationIsTheRecordTheLedgerHeadWouldGive() throws {
+        let key = VoterKey()
+        let segs = (0..<3).map { h32("p\($0)") }
+        let early = try ShycamCrypto.RecordSigner(chainId: "chain-x", tenant: "pass", channelId: "originals", streamId: h32("s"), key: key, kind: "upload")
+            .next(segmentHashes: segs, startMs: 5, endMs: 5, final: true)
+        let later = try ShycamCrypto.RecordSigner(chainId: "chain-x", tenant: "pass", channelId: "originals", streamId: h32("s"), key: key, kind: "upload",
+                                                  head: ShycamCrypto.Head(records: 0, kind: "upload")).next(segmentHashes: segs, startMs: 5, endMs: 5, final: true)
+        XCTAssertEqual(early.dataJSON, later.dataJSON)
+        XCTAssertEqual(early.hash, later.hash)
+        XCTAssertTrue(early.txJSON.hasPrefix(#"{"type":3,"#) && early.txJSON.hasSuffix(early.dataJSON + "}"))
+    }
+
     func testRegistrationBindsTheStreamKey() throws {
         let key = VoterKey()
         let env = try ShycamCrypto.registration(tenant: "pass", channelId: "live", key: key,

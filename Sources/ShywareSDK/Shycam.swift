@@ -321,5 +321,10 @@ public actor CamClient {
 
     /// Sends one signed record to the chain, its data byte for byte as signed.
     public func append(_ record: ShycamCrypto.Signed) async throws { _ = try await call("/append", body: Data(record.txJSON.utf8)) }
+
+    /// Sends a record signed earlier (its txJSON, kept in place of the key): an upload's one final
+    /// record can be signed at registration and appended whenever the gate has published the stream,
+    /// from a later app launch.
+    public func append(txJSON: String) async throws { _ = try await call("/append", body: Data(txJSON.utf8)) }
 }
 
