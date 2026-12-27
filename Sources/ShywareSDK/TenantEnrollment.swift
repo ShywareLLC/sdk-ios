@@ -168,11 +168,41 @@ public actor TenantEnrollmentClient {
     /// with a fresh scan and nothing stored. Up to 256 ids; entries not theirs are left out. Each
     /// statement is signed for 5 minutes, for a tenant server to check (adapters/server/entryOwner).
     public func entryOwner(device: DiditDevice, devicePubHex: String, scope: String, ledger: String, submissionIds: [String]) async throws -> [EntryOwnership] {
-        guard !submissionIds.isEmpty, submissionIds.count <= 256,
-              submissionIds.allSatisfy({ $0.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil })
-        else { throw EnrollmentRefusal(status: 0, code: nil, message: "submission ids must be 32 bytes of hex (at most 256)") }
+        try checkIds(submissionIds)
         var body: [String: Any] = try TenantEnrollment.deviceProof(device: device, devicePubHex: devicePubHex, scope: scope)
-        body["ledger"] = ledger; body["scope"] = scope; body["voter_pub_key"] = devicePubHex; body["submission_ids"] = submissionIds
+        body["voter_pub_key"] = devicePubHex
+        return try await owned(body, scope: scope, ledger: ledger, submissionIds: submissionIds)
+    }
+
+    /// The same, on sign-in tenants (identity.provider none, auth.oidc: store-family configs):
+    /// proven with the account's ID token, so signing in again on any device finds one's own.
+    public func entryOwner(idToken: String, scope: String, ledger: String, submissionIds: [String]) async throws -> [EntryOwnership] {
+        try checkIds(submissionIds)
+        return try await owned(["id_token": idToken], scope: scope, ledger: ledger, submissionIds: submissionIds)
+    }
+
+    /// Enrolls one device key for one scope from the signed-in account (POST /enroll/oidc), on
+    /// sign-in tenants. messageNonce: a chat message's or cam stream's own public id, required for
+    /// chat and cam scopes (one enrollment per entry), refused otherwise.
+    public func enrollWithAccount(idToken: String, devicePubHex: String, scope: String, ledger: String, messageNonce: String? = nil) async throws -> ScopeAttestation {
+        var body: [String: Any] = ["ledger": ledger, "scope": scope, "device_pub_key": devicePubHex, "id_token": idToken]
+        if let messageNonce { body["message_nonce"] = messageNonce }
+        let (status, out) = try await postRaw("/enroll/oidc", body)
+        guard (200..<300).contains(status) else { throw refusal(status, out) }
+        guard let hash = out["identity_hash"] as? String, hash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+              let sig = out["idv_attestation_sig"] as? String, !sig.isEmpty
+        else { throw EnrollmentRefusal(status: 200, code: nil, message: "unexpected enrollment response") }
+        return ScopeAttestation(identityHash: hash, signatureHex: sig, signedScope: nil, weight: out["weight"] as? Int)
+    }
+
+    private func checkIds(_ ids: [String]) throws {
+        guard !ids.isEmpty, ids.count <= 256, ids.allSatisfy({ $0.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil })
+        else { throw EnrollmentRefusal(status: 0, code: nil, message: "submission ids must be 32 bytes of hex (at most 256)") }
+    }
+
+    private func owned(_ proof: [String: Any], scope: String, ledger: String, submissionIds: [String]) async throws -> [EntryOwnership] {
+        var body = proof
+        body["ledger"] = ledger; body["scope"] = scope; body["submission_ids"] = submissionIds
         let (status, out) = try await postRaw("/entry/owner", body)
         guard (200..<300).contains(status) else { throw refusal(status, out) }
         return ((out["owned"] as? [[String: Any]]) ?? []).compactMap { o in

@@ -44,6 +44,27 @@ final class EntryOwnerTests: XCTestCase {
         XCTAssertEqual(owned.first?.json["submission_id"], id)
     }
 
+    func testSignInOwnershipSendsOnlyTheIdToken() async throws {
+        let id = String(repeating: "ab", count: 32)
+        OwnerStub.reply = (200, #"{"owned":[{"submission_id":"\#(id)","statement":"{}","signature":"ee"}]}"#)
+        let owned = try await client().entryOwner(idToken: "a.b.c", scope: "mux-com/cam/originals", ledger: "community", submissionIds: [id])
+        XCTAssertEqual(owned.map(\.submissionId), [id])
+        XCTAssertEqual(OwnerStub.body["id_token"] as? String, "a.b.c")
+        XCTAssertNil(OwnerStub.body["mac"]); XCTAssertNil(OwnerStub.body["voter_pub_key"])
+        XCTAssertEqual(OwnerStub.body["submission_ids"] as? [String], [id])
+    }
+
+    func testEnrollsFromTheSignInForOneEntry() async throws {
+        let ih = String(repeating: "12", count: 32), nonce = String(repeating: "34", count: 32)
+        OwnerStub.reply = (200, #"{"identity_hash":"\#(ih)","idv_attestation_sig":"c2ln"}"#)
+        let a = try await client().enrollWithAccount(idToken: "a.b.c", devicePubHex: "cd", scope: "mux-com/cam/originals", ledger: "community", messageNonce: nonce)
+        XCTAssertEqual(a.identityHash, ih)
+        XCTAssertEqual(OwnerStub.seen?.url?.absoluteString, "https://gate.test/enroll/oidc")
+        XCTAssertEqual(OwnerStub.body["message_nonce"] as? String, nonce)
+        XCTAssertEqual(OwnerStub.body["id_token"] as? String, "a.b.c")
+        XCTAssertEqual(OwnerStub.body["device_pub_key"] as? String, "cd")
+    }
+
     func testRefusesBadIdsBeforeAsking() async {
         do {
             _ = try await client().entryOwner(device: device, devicePubHex: "00", scope: "s", ledger: "community", submissionIds: ["nothex"])

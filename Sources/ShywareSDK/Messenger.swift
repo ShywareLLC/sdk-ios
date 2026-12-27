@@ -226,19 +226,9 @@ public actor Messenger {
     }
 
     private func enroll(_ id: String, _ key: VoterKey, nonce: String) async throws -> ScopeAttestation {
-        let out: [String: Any]
-        do {
-            out = try await call("POST", "\(gate)/enroll/oidc", [
-                "ledger": ledger, "scope": MessengerCrypto.scope(tenant: tenant, conversationId: id),
-                "device_pub_key": key.publicKeyHex, "id_token": try await idToken(), "message_nonce": nonce,
-            ], auth: false)
-        } catch let e as MessengerError {
-            throw EnrollmentRefusal(status: e.status, code: e.code, message: e.message)
-        }
-        guard let hash = out["identity_hash"] as? String, hash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
-              let sig = out["idv_attestation_sig"] as? String, !sig.isEmpty
-        else { throw MessengerError(status: 0, code: nil, message: "unexpected enrollment response") }
-        return ScopeAttestation(identityHash: hash, signatureHex: sig, signedScope: nil)
+        try await TenantEnrollmentClient(gateBase: gate, session: session).enrollWithAccount(
+            idToken: try await idToken(), devicePubHex: key.publicKeyHex,
+            scope: MessengerCrypto.scope(tenant: tenant, conversationId: id), ledger: ledger, messageNonce: nonce)
     }
 
     public struct Sent: Sendable { public let submissionId: String; public let at: String; public let kept: KeptMessage? }
