@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.48
+
+- `CamClient` takes `streamKey` and never makes or keeps a stream key: `EnclaveStreamKeys` re-derives each creator stream's seed from the sign-in (POST /cam/stream-key, sealed with Oblivious HTTP). `register` returns the stream's nonce instead of a seed; `writer(channelId:streamId:streamNonce:kind:)` re-derives the key from it.
+
 ## 0.3.47
 
 - `ShycamCrypto` and `CamClient`: stream integrity on the shycam core, byte-compatible with the web SDK's `clients/shycam` and sdk-android 0.4.21 (segment roots, record hashes, the record signer, `verifyRecords`/`verifySegments`, creator stream registration with one enrollment per stream).

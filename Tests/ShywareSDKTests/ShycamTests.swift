@@ -70,4 +70,11 @@ final class ShycamTests: XCTestCase {
         XCTAssertTrue(key.publicKey.isValidSignature(Data(base64Encoded: data["device_sig"] as! String)!,
                                                      for: Data(MessengerCrypto.deviceMessage(op: "submit", nonceHex: h32("nonce"), scope: "pass/cam/live", payloadJSON: payloadJSON).utf8)))
     }
+
+    func testEnclaveStreamKeysNeedThePinnedConfigs() {
+        XCTAssertThrowsError(try EnclaveStreamKeys(tenant: "pass", ledger: "community", gateBase: "https://gate.example",
+                                                   ohttpConfigsHex: [], idToken: { "t" }))
+        XCTAssertNoThrow(try EnclaveStreamKeys(tenant: "pass", ledger: "community", gateBase: "https://gate.example/",
+                                               ohttpConfigsHex: ["010020b536490881a857c7ddc4c1bf41638a9915e11b6c3ac70860b765211f36a0d119000400010001"], idToken: { "t" }))
+    }
 }
