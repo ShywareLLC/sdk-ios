@@ -152,12 +152,14 @@ public actor TenantEnrollmentClient {
     }
 
     /// The enclave's statement for one device key and scope (Didit tenants, and the
-    /// recovery scope on identus tenants).
-    public func attestScope(device: DiditDevice, devicePubHex: String, scope: String, ledger: String?) async throws -> ScopeAttestation {
+    /// recovery scope on identus tenants). streamNonce: required for a cam scope (one
+    /// enrollment per stream, so a creator's streams aren't linkable), refused otherwise.
+    public func attestScope(device: DiditDevice, devicePubHex: String, scope: String, ledger: String?, streamNonce: String? = nil) async throws -> ScopeAttestation {
         let proof = try TenantEnrollment.deviceProof(device: device, devicePubHex: devicePubHex, scope: scope)
         var body: [String: String] = ["user_id": proof["user_id"]!, "device_id": proof["device_id"]!, "voter_pub_key": devicePubHex, "poll_id": scope,
                                       "timestamp": proof["timestamp"]!, "mac": proof["mac"]!, "identity_key": proof["identity_key"]!]
         if let ledger { body["ledger"] = ledger }
+        if let streamNonce { body["stream_nonce"] = streamNonce }
         return try attestation(from: try await post("/attest", body))
     }
 

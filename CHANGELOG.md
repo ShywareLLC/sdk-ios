@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.47
+
+- `ShycamCrypto` and `CamClient`: stream integrity on the shycam core, byte-compatible with the web SDK's `clients/shycam` and sdk-android 0.4.21 (segment roots, record hashes, the record signer, `verifyRecords`/`verifySegments`, creator stream registration with one enrollment per stream).
+- `TenantEnrollment.attestScope` takes `streamNonce` for cam scopes.
+
 ## 0.3.46
 
 - Removed `CognitoSignIn` and `CognitoConfig`: a consumer app's sign-in is its own login, not Shyware's. Consumer apps use their own sign-in page (`Consumers/shared/mobile/ios` `AppSignIn` in the monorepo).
