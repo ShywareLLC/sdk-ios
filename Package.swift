@@ -15,8 +15,11 @@ let package = Package(
         .library(name: "DPIAHelpers", targets: ["DPIAHelpers"]),
     ],
     targets: [
+        // The zk membership prover (core zk/membership, `make apple`).
+        .binaryTarget(name: "ShywareMembershipFFI", path: "Frameworks/ShywareMembership.xcframework"),
         .target(
             name: "ShywareSDK",
+            dependencies: ["ShywareMembershipFFI"],
             path: "Sources/ShywareSDK",
             resources: [
                 // wasm_exec.js, zk-prover.html, zk-prover.wasm (cmd/zk-prover-wasm,

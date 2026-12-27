@@ -73,8 +73,10 @@ public enum TenantBallot {
     /// A new ballot (type 2). sealed: the poll is sealed; the envelope carries
     /// only the commitment, and the result's `sealed` must be kept with the
     /// poll's key to `reveal` the ballot once the poll is paused.
+    /// membership: on a zk poll, the member's secret and the registry's
+    /// leaves (and root); the cast proves membership for this key and nonce.
     public static func cast(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: [String],
-                            sealed: Bool = false) throws -> Ballot {
+                            sealed: Bool = false, membership: (secretHex: String, leaves: [String], root: String?)? = nil) throws -> Ballot {
         guard !choices.isEmpty else { throw EnrollmentRefusal(status: 0, code: nil, message: "choices are required") }
         let n = nonce()
         let s = sealed ? seal(pollId: pollId, choices: choices) : nil
@@ -83,6 +85,9 @@ public enum TenantBallot {
         var d = try base(pollId: pollId, key: key, enrollment: enrollment, beacon: beacon, msg: msg)
         d["submission_nonce"] = n; d["choices"] = sealed ? [String]() : choices
         if let s { d["commitment"] = s.commitment }
+        if let m = membership {
+            d["membership"] = try Membership.prove(secretHex: m.secretHex, leaves: m.leaves, expectedRoot: m.root, pollId: pollId, voterPubHex: pubHex(key), nonceHex: n).json
+        }
         return Ballot(envelope: ["type": 2, "data": d], submissionId: submissionId(beaconHashHex: beacon.hash.lowercased(), nonceHex: n), sealed: s)
     }
 

@@ -1,0 +1,4 @@
+module ShywareMembershipFFI {
+    header "shyware_membership.h"
+    export *
+}
