@@ -412,11 +412,6 @@ public actor VotingClient {
         public var errorDescription: String? { "Your membership is being registered on the ledger; try again in a minute" }
     }
 
-    /// This person's membership is registered from another device; ensureMembership(userId:replace: true) moves it here.
-    public struct MembershipElsewhere: Error, LocalizedError {
-        public var errorDescription: String? { "Your membership is on another device; move it to this one to vote in this poll here" }
-    }
-
     private func membershipSecret(for userId: String) throws -> String {
         let account = "membership-secret:\(userId)"
         if let data = voterKeyStore.data(account: account), let s = String(data: data, encoding: .utf8), s.count == 64 { return s }
@@ -426,18 +421,13 @@ public actor VotingClient {
     }
 
     /// Registers this device's membership commitment (Thumbprint's own
-    /// ledger): a 32-byte secret made here and never sent, its commitment
-    /// published in the registry through the gate. A member whose
-    /// registration is on the ledger under another secret (a lost phone)
-    /// replaces it; the relay, as reconciling authority, approves the
-    /// replacement for the same enrolled identity. Returns true once this
-    /// device's commitment is on the ledger; false while a registration it
-    /// just sent waits for the next release. A member holds one commitment:
-    /// a person registered from another device gets MembershipElsewhere
-    /// unless `replace` (the person's choice to move it here; the other
-    /// device stops proving).
+    /// ledger), its empty vote: a 32-byte secret made here and never sent, its
+    /// commitment published in the registry through the gate. Every device a
+    /// person uses registers its own, each attested for its own scope.
+    /// Returns true once this device's commitment is on the ledger; false
+    /// while a registration it just sent waits for the next release.
     @discardableResult
-    public func ensureMembership(userId: String, replace: Bool = false) async throws -> Bool {
+    public func ensureMembership(userId: String) async throws -> Bool {
         guard (try? manifest.ledgerTenant()) == nil else {
             throw ShywareError.invalidInput("A tenant's members register through its server (twoListRoutes core membership)")
         }
@@ -447,16 +437,16 @@ public actor VotingClient {
         }
         let secret = try membershipSecret(for: userId)
         let registry: MembershipRegistry = try await get("/membership")
-        if (registry.leaves ?? []).contains(try Membership.commitment(secretHex: secret)) { return true }
+        let commitment = try Membership.commitment(secretHex: secret)
+        if (registry.leaves ?? []).contains(commitment) { return true }
         let key = VoterKey()
+        let scope = try Membership.registrationScope(commitment: commitment)
         let a = try await enclaveClient.attestKey(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
                                                   identityKeyHex: device.identityKeyHex, voterPubKeyHex: TenantBallot.pubHex(key),
-                                                  pollId: Membership.thumbprintScope)
-        let op = (registry.members ?? []).contains(a.identityHash) ? "replace" : "register"
-        if op == "replace" && !replace { throw MembershipElsewhere() }
+                                                  pollId: scope)
         let beacon = try await fetchBeacon()
-        let envelope = try Membership.registration(op: op, secretHex: secret, key: key,
-            enrollment: ScopeAttestation(identityHash: a.identityHash, signatureHex: Self.hex(a.signature), signedScope: Membership.thumbprintScope),
+        let envelope = try Membership.registration(secretHex: secret, key: key,
+            enrollment: ScopeAttestation(identityHash: a.identityHash, signatureHex: Self.hex(a.signature), signedScope: scope),
             beacon: TenantBallot.Beacon(hash: beacon.hash, height: beacon.height))
         let _: Queued = try await post("/membership/register", body: envelope)
         return false

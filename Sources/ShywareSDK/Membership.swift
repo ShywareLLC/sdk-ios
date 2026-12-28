@@ -1,13 +1,16 @@
 // Membership.swift -- the device side of the member registry and zk polls
 // (web clients/utilities/membership.js; core domain/state/membership.go).
 //
-// At its first IDV scan a device makes a 32-byte secret that never leaves it
-// and registers the commitment H(secret || 1 || 1) with a key the enclave
-// attested for the registry scope. A zk poll's cast proves, in zero knowledge
-// (hash-based, post-quantum, no trusted setup), that it comes from some
-// registered commitment, and carries the member's one tag for the poll. The
-// enclave never sees the secret, so it can't cast as the member. The prover
-// is the chain's own verifier crate (core zk/membership), linked natively.
+// After its IDV scan each device makes a 32-byte secret that never leaves it
+// and registers the commitment H(secret || 1 || 1), its empty vote, with a key
+// the enclave attested for that registration's own scope (registrationScope),
+// so a person's registrations share no identity hash. A zk poll's cast proves,
+// in zero knowledge (hash-based, post-quantum, no trusted setup), that it comes
+// from some registered commitment, and carries that commitment's one tag for
+// the poll. The enclave never sees the secret, so it can't cast as the device.
+// Every device a person uses registers; one vote per person per poll is the
+// poll's own rule. The prover is the chain's own verifier crate (core
+// zk/membership), linked natively.
 import Foundation
 import CryptoKit
 import ShywareMembershipFFI
@@ -15,10 +18,13 @@ import ShywareMembershipFFI
 public enum Membership {
     /// Every registered commitment's weight (zk polls are unweighted).
     public static let weight: UInt32 = 1
-    /// Thumbprint's registry enrollment scope.
-    public static let thumbprintScope = "~membership"
-    /// A tenant's registry enrollment scope.
-    public static func scope(tenant: String) -> String { "\(tenant)/membership/registry" }
+    /// The scope one registration is attested for: Thumbprint's chain without a
+    /// tenant, "<tenant>/membership/<commitment>" with one.
+    public static func registrationScope(commitment: String, tenant: String? = nil) throws -> String {
+        _ = try bytes(commitment)
+        if let tenant { return "\(tenant)/membership/\(commitment)" }
+        return "~membership:\(commitment)"
+    }
 
     public struct Proof: Sendable, Equatable { public let root: String; public let tag: String; public let proofBase64: String
         public var json: [String: String] { ["root": root, "tag": tag, "proof": proofBase64] } }
@@ -96,11 +102,10 @@ public enum Membership {
             return shy_verify(u(a), proof.count, u(b), u(c), u(d), poll.count, weight, u(e), msg.count) == 1 } } } } }
     }
 
-    /// A registration envelope {op, data}: "register" the first time, "replace"
-    /// after losing the secret (the server, as reconciling authority, adds its
-    /// approval). key/enrollment: a key the enclave attested for the registry scope.
-    public static func registration(op: String = "register", secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon) throws -> [String: Any] {
-        guard op == "register" || op == "replace" else { throw Failure.invalidInput }
+    /// A registration envelope {op: "register", data}. key/enrollment: a key the
+    /// enclave attested for registrationScope of this secret's commitment.
+    public static func registration(secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon) throws -> [String: Any] {
+        let op = "register"
         let c = try commitment(secretHex: secretHex)
         let n = hex(Data((0..<32).map { _ in UInt8.random(in: 0...255) }))
         let sig = try key.signature(for: registrationMessage(op: op, nonceHex: n, commitment: c))
