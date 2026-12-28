@@ -6,61 +6,58 @@ import ShywareMembershipFFI
 // clients/notes and Android's Notes.kt. Callers only, no UI.
 //
 // Money as two lists: each note is a List 1 entry {commitment, amount_ct,
-// kem_ct} under a one-time owner commitment; List 2 holds one holder hash per
-// note that only the admission gate can derive. Every amount is hidden:
-// commitment = Poseidon2(amount limbs, blind), amount_ct the amount masked,
-// both from the KEM shared secret, so only payer and payee read it. Payer
-// initiated:
+// kem_ct} under a one-time owner; List 2 holds one holder hash per note that
+// only the admission gate can derive; both lists only grow. Every amount is
+// hidden.
 //
-//   1. NoteKeys: an ML-DSA-65 device key and an ML-KEM-768 receive key, kept
-//      as their seeds (store both in the Keychain). The device key's seed also
-//      gives the spend secret, whose spend point the address publishes.
-//   2. Enroll the device key for Notes.receiveScope(tenant) like any scope,
-//      then NotesClient.requestReceiveAddress: a reusable address the enclave
-//      signs, with the payee's identity sealed to it. Share it with payers.
-//   3. Notes.payTo encapsulates to the receive key: the shared secret gives a
-//      one-time tag, the blind and the amount mask; Notes.findMine finds and
-//      opens the notes these keys can spend, on the device.
-//   4. Notes.buildPay makes one zero-knowledge transfer proof (zk/membership
-//      notes.rs): the payer holds every input's spend secret and tag, and
-//      inputs = outputs + burn. The chain checks it and never sees a spend
-//      key, point or amount. The tenant authority proves and signs mints
-//      (buildMint) and co-signs burns (signAsAuthority); their amounts are
-//      public, so supply is.
+//   1. A person's wire key W comes from two halves, the enclave's and the
+//      reconciling authority's, each released on the tenant's identity check
+//      (sign-in, or Didit where the config asks) and never stored
+//      (NotesClient.fetchWireKey). From W (WireKeys): the spend point, the
+//      ML-KEM-768 receive key and the address key, the same on every device of
+//      the person: one address, one balance.
+//   2. Each device keeps its own registered secret (KeychainNoteDeviceStore, a
+//      credential: lost, a new one is registered) and registers
+//      Notes.deviceLeaf in the tenant's member registry
+//      (Membership.registration with pointHex). Suspending it there stops it
+//      spending.
+//   3. Enroll the address key for Notes.receiveScope(tenant), then
+//      NotesClient.requestReceiveAddress: the enclave signs it, with the
+//      person's identity sealed to it. Share it with payers.
+//   4. Notes.payTo encapsulates to the receive key; Notes.findMine finds and
+//      opens the person's unspent notes, on the device.
+//   5. Notes.buildPay makes one zero-knowledge transfer proof (zk/membership
+//      notes.rs v4): a registered device of the person who owns every input
+//      spends them under the chain's note tree, and inputs + mint = outputs +
+//      burn. The chain sees nullifiers and roots, never which note was spent:
+//      no spend graph.
 //
-// A person's devices share one set of receive keys (DeviceLink,
-// Notes.linkPayload); there is no recovery path for notes.
+// Residual: the enclave and the RA together can derive W (as voting's
+// recovery, T25).
 
-/// A payee's receive keys. The same seeds give the same keys on web and Android.
-public struct NoteKeys {
+/// Everything a device needs from the person's wire key W (32 bytes). Keep it in
+/// memory; derive it again after the next sign-in. Same W, same keys on web and Android.
+public struct WireKeys: @unchecked Sendable {
     public static let kemPublicKeyBytes = 1184
     public static let kemCiphertextBytes = 1088
 
-    /// The ML-DSA-65 spend key (its 32-byte seed is `spend.rawRepresentation`).
-    public let spend: VoterKey
-    /// The ML-KEM-768 seed (64 bytes, d || z): the receive key's private half.
-    public let kemSeed: Data
+    let wireKey: Data
+    /// The key that asks for the address (what the receive scope enrolls).
+    public let addressKey: VoterKey
+    /// The ML-KEM-768 seed (64 bytes, d || z) derived from W.
+    let kemSeed: Data
     /// The receive key (1184 bytes).
     public let kemPublicKey: Data
     private let cryptoKitKEM: Any?
 
-    /// Fresh keys.
-    public init() {
-        var seed = Data(count: 64)
-        let status = seed.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 64, $0.baseAddress!) }
-        precondition(status == errSecSuccess, "SecRandomCopyBytes failed")
-        try! self.init(spendSeed: VoterKey().rawRepresentation, kemSeed: seed)
-    }
-
-    public init(spendSeed: Data, kemSeed: Data) throws {
-        try self.init(spendSeed: spendSeed, kemSeed: kemSeed, engine: .automatic)
-    }
+    public init(wireKey: Data) throws { try self.init(wireKey: wireKey, engine: .automatic) }
 
     /// `engine: .javaScript` forces the pre-26 path (tests run both on 26).
-    init(spendSeed: Data, kemSeed: Data, engine: VoterKey.Engine) throws {
-        guard kemSeed.count == 64 else { throw CryptoKitError.incorrectKeySize }
-        spend = try VoterKey(seed: spendSeed, engine: engine)
-        self.kemSeed = kemSeed
+    init(wireKey: Data, engine: VoterKey.Engine) throws {
+        guard wireKey.count == 32 else { throw CryptoKitError.incorrectKeySize }
+        self.wireKey = wireKey
+        addressKey = try VoterKey(seed: Data(SHA256.hash(data: Data("shynotes-address-key-v1\0".utf8) + wireKey)), engine: engine)
+        kemSeed = Data(SHA512.hash(data: Data("shynotes-receive-kem-v1\0".utf8) + wireKey))
         if engine == .automatic, #available(iOS 26.0, macOS 26.0, *) {
             let key = try MLKEM768.PrivateKey(seedRepresentation: kemSeed, publicKey: nil)
             cryptoKitKEM = key
@@ -71,12 +68,15 @@ public struct NoteKeys {
         }
     }
 
-    public var spendPubHex: String { spend.publicKeyHex }
-    /// The spend secret (never leaves the device).
-    var spendSecret: Data { Data(SHA256.hash(data: Data("shynotes-spend-secret-v1\0".utf8) + spend.rawRepresentation)) }
-    /// The public spend point a receive address carries.
-    public var spendPointHex: String { Notes.hex(NoteSpend.point(spendSecret)) }
+    public var addressPubHex: String { addressKey.publicKeyHex }
+    /// The person's spend point Poseidon2(W || 3), what the address publishes.
+    public var spendPointHex: String { Notes.hex(NoteSpend.point(wireKey)) }
     public var kemPubHex: String { Notes.hex(kemPublicKey) }
+    /// A note's nullifier Poseidon2(nk || tag) ("" if malformed).
+    func nullifier(tagHex: String) -> String {
+        guard let t = Data(hexString: tagHex), t.count == 32, let n = NoteSpend.hash32(shy_note_nullifier, wireKey, t) else { return "" }
+        return Notes.hex(n)
+    }
 
     /// The shared secret for a note's ciphertext (a wrong key gives a wrong secret).
     public func decapsulate(_ cipherText: Data) throws -> Data {
@@ -91,14 +91,13 @@ public enum Notes {
     public struct Beacon: Sendable { public let hash: String; public let height: Int64
         public init(hash: String, height: Int64) { self.hash = hash; self.height = height } }
     public struct Envelope: @unchecked Sendable { public let envelope: [String: Any]; public let noteIds: [String] }
-    /// A note these keys can spend: the published note, its tag, and its opening (amount, blind).
+    /// A note the person can spend: the published note, its tag, its opening (amount, blind),
+    /// its place in the note tree and its nullifier.
     public struct Owned: @unchecked Sendable {
         public let note: [String: Any]; public let tag: String; public let amount: Int64; public let blind: String
+        public let index: Int; public let nullifier: String
         public var noteId: String { note["submission_id"] as? String ?? "" }
     }
-    /// An owned note with the keys and address that own it, ready to spend.
-    public struct Spendable { public let owned: Owned; public let keys: NoteKeys; public let address: [String: Any]
-        public init(owned: Owned, keys: NoteKeys, address: [String: Any]) { self.owned = owned; self.keys = keys; self.address = address } }
     /// One output: `output` goes in the envelope; the opening (amount, blind) stays with the payer to prove with.
     public struct Paid: @unchecked Sendable { public let output: [String: Any]; public let amount: Int64; public let blind: String }
 
@@ -110,7 +109,7 @@ public enum Notes {
     /// The largest amount one note holds (the transfer circuit's range).
     public static let maxAmount: Int64 = (1 << 48) - 1
     public static func addressRequestMessage(tenant: String, kemPubHex: String, spendPointHex: String) -> String {
-        "shynotes-address-request-v2:\(tenant):\(kemPubHex):\(spendPointHex)"
+        "shynotes-address-request-v4:\(tenant):\(kemPubHex):\(spendPointHex)"
     }
 
     static func hex<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 { bytes.map { String(format: "%02x", $0) }.joined() }
@@ -121,7 +120,22 @@ public enum Notes {
     private static func isHex32(_ s: String) -> Bool { s.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil }
 
     public static func addressId(_ a: [String: Any]) -> String {
-        sha256Hex("shynotes-address-v2\0\(str(a, "tenant"))\0\(str(a, "kem_pub"))\0\(str(a, "spend_pub"))\0\(str(a, "spend_point"))\0\(str(a, "holder"))")
+        sha256Hex("shynotes-address-v4\0\(str(a, "tenant"))\0\(str(a, "kem_pub"))\0\(str(a, "spend_point"))\0\(str(a, "holder"))")
+    }
+    /// W = sha256("shynotes-wire-key-v1\0" || enclave half || RA half).
+    public static func wireKey(enclaveHalfHex: String, raHalfHex: String) throws -> Data {
+        guard let e = Data(hexString: enclaveHalfHex), e.count == 32, let r = Data(hexString: raHalfHex), r.count == 32 else { throw Refusal(message: "each half is 32 bytes") }
+        return sha256(Data("shynotes-wire-key-v1\0".utf8) + e + r)
+    }
+    /// This device's registry leaf for the person: Poseidon2(d || 1 || 1 || P) ("" if malformed).
+    public static func deviceLeaf(deviceSecretHex: String, keys: WireKeys) -> String {
+        guard let d = Data(hexString: deviceSecretHex), d.count == 32, let p = Data(hexString: keys.spendPointHex), let l = NoteSpend.hash32(shy_device_leaf, d, p) else { return "" }
+        return hex(l)
+    }
+    /// A note's leaf in the chain's note tree: Poseidon2(owner || value) ("" if malformed).
+    public static func noteLeaf(ownerHex: String, valueHex: String) -> String {
+        guard let o = Data(hexString: ownerHex), o.count == 32, let v = Data(hexString: valueHex), v.count == 32, let l = NoteSpend.hash32(shy_note_leaf, o, v) else { return "" }
+        return hex(l)
     }
     /// A note's owner: Poseidon2(spend point || tag), as the chain's transfer proof sees it ("" if malformed).
     public static func noteOwner(spendPointHex: String, tagHex: String) -> String {
@@ -165,14 +179,17 @@ public enum Notes {
         let op = envelope["op"] as? String ?? ""
         let d = envelope["data"] as? [String: Any] ?? [:]
         let issuance = op == "mint" ? str(d, "issuance_id") : str(d, "burn")
-        let inputs = (d["inputs"] as? [[String: Any]] ?? []).map { str($0, "note_id") }.joined(separator: ",")
-        let t = tenant.map { "\($0)\0" } ?? ""
-        return sha256(Data("shynotes-\(op)-\(kind)\0\(t)\(str(d, "scoping_id"))\0\(str(d, "submission_nonce"))\0\(str(d, "beacon_block_hash"))\0\(issuance)\0\(inputs)\0\(outputsHash(d["outputs"] as? [[String: Any]] ?? []))".utf8))
+        let nullifiers = (d["nullifiers"] as? [String] ?? []).joined(separator: ",")
+        let outs = outputsHash(d["outputs"] as? [[String: Any]] ?? [])
+        if let tenant {
+            return sha256(Data("shynotes-\(op)-\(kind)\0\(tenant)\0\(str(d, "scoping_id"))\0\(str(d, "submission_nonce"))\0\(str(d, "beacon_block_hash"))\0\(issuance)\0\(nullifiers)\0\(outs)".utf8))
+        }
+        return sha256(Data("shynotes-\(op)-\(kind)\0\(str(d, "scoping_id"))\0\(str(d, "submission_nonce"))\0\(str(d, "beacon_block_hash"))\0\(issuance)\0\(nullifiers)\0\(str(d, "notes_root"))\0\(str(d, "registry_root"))\0\(outs)".utf8))
     }
-    /// The 32 bytes a transfer's proof is bound to (core shynotes.TransferMessage).
-    public static func transferMessage(envelope: [String: Any]) -> Data { bound("v3", tenant: nil, envelope: envelope) }
+    /// The 32 bytes a transfer's proof is bound to (core shynotes.TransferMessage v4).
+    public static func transferMessage(envelope: [String: Any]) -> Data { bound("v4", tenant: nil, envelope: envelope) }
     /// The 32 bytes the tenant authority signs on a mint or a burning payment (to the gate).
-    public static func message(tenant: String, envelope: [String: Any]) -> Data { bound("authority-v3", tenant: tenant, envelope: envelope) }
+    public static func message(tenant: String, envelope: [String: Any]) -> Data { bound("authority-v4", tenant: tenant, envelope: envelope) }
 
     private static func encapsulate(_ kemPub: Data) throws -> (Data, Data) {
         if #available(iOS 26.0, macOS 26.0, *) {
@@ -186,8 +203,7 @@ public enum Notes {
     /// One output paying `amount` to `address` (the tag goes to the gate, never the ledger).
     public static func payTo(address: [String: Any], amount: Int64) throws -> Paid {
         guard amount >= 0, amount <= maxAmount else { throw Refusal(message: "an amount is an integer from 0 to 2^48-1 in the asset's smallest unit") }
-        guard let kemPub = Data(hexString: str(address, "kem_pub")), kemPub.count == NoteKeys.kemPublicKeyBytes, str(address, "spend_pub").count == 3904,
-              isHex32(str(address, "spend_point"))
+        guard let kemPub = Data(hexString: str(address, "kem_pub")), kemPub.count == WireKeys.kemPublicKeyBytes, isHex32(str(address, "spend_point"))
         else { throw Refusal(message: "not a receive address") }
         let (ct, secret) = try encapsulate(kemPub)
         let t = tag(fromSecret: secret)
@@ -197,18 +213,23 @@ public enum Notes {
         return Paid(output: out, amount: amount, blind: k.blind)
     }
 
-    /// The notes in an asset's records these keys can spend, opened (one decapsulation each, on the device).
-    public static func findMine(records: [String: Any], keys: NoteKeys) -> [Owned] {
-        (records["submissions"] as? [[String: Any]] ?? []).compactMap { note in
+    /// The person's unspent notes of an asset, opened (one decapsulation each, on the device).
+    /// tree: the note tree's leaves (/tree/<asset>); spent: the spent nullifiers (/nullifiers/<asset>).
+    public static func findMine(records: [String: Any], keys: WireKeys, tree: [String], spent: Set<String>) -> [Owned] {
+        var at: [String: Int] = [:]
+        for (i, l) in tree.enumerated() where at[l] == nil { at[l] = i }
+        return (records["submissions"] as? [[String: Any]] ?? []).compactMap { note in
             let payload = note["payload"] as? [String: Any] ?? [:]
-            guard let ct = Data(base64Encoded: str(payload, "kem_ct")), ct.count == NoteKeys.kemCiphertextBytes, isHex32(str(payload, "commitment")),
+            guard let ct = Data(base64Encoded: str(payload, "kem_ct")), ct.count == WireKeys.kemCiphertextBytes, isHex32(str(payload, "commitment")),
                   let secret = try? keys.decapsulate(ct) else { return nil }
             let t = tag(fromSecret: secret)
             guard str(note, "owner_hash") == noteOwner(spendPointHex: keys.spendPointHex, tagHex: t) else { return nil }
+            let nf = keys.nullifier(tagHex: t)
+            guard !spent.contains(nf), let index = at[noteLeaf(ownerHex: str(note, "owner_hash"), valueHex: str(payload, "commitment"))] else { return nil }
             // A note whose masked amount doesn't open its commitment can't be spent: skipped.
             let k = amountKeys(secret: secret)
             guard let amount = unmaskAmount(str(payload, "amount_ct"), mask: k.mask), noteValue(amount: amount, blindHex: k.blind) == str(payload, "commitment") else { return nil }
-            return Owned(note: note, tag: t, amount: amount, blind: k.blind)
+            return Owned(note: note, tag: t, amount: amount, blind: k.blind, index: index, nullifier: nf)
         }
     }
 
@@ -225,35 +246,55 @@ public enum Notes {
     }
 
     private static func u64(_ v: Int64) -> Data { var le = UInt64(v).littleEndian; return Data(bytes: &le, count: 8) }
-    private static func prove(_ inputs: [Spendable], _ outputs: [Paid], mint: Int64, burn: Int64, message: Data) throws -> String {
+    private static func u32(_ v: Int) -> Data { var le = UInt32(v).littleEndian; return Data(bytes: &le, count: 4) }
+    private static func flat(_ leaves: [String]) throws -> Data {
+        try leaves.reduce(into: Data()) { acc, l in guard let b = Data(hexString: l), b.count == 32 else { throw Refusal(message: "a leaf is 32 bytes") }; acc += b }
+    }
+    struct Spender { let wireKey: Data; let device: Data; let registry: [String]; let registryIndex: Int; let notes: [String] }
+    private static func prove(_ spender: Spender?, _ inputs: [Owned], _ outputs: [Paid], mint: Int64, burn: Int64, message: Data) throws -> String {
         var ins = Data()
         for s in inputs {
-            guard let t = Data(hexString: s.owned.tag), t.count == 32, let b = Data(hexString: s.owned.blind), b.count == 32 else { throw Refusal(message: "invalid note opening") }
-            ins += s.keys.spendSecret + t + u64(s.owned.amount) + b
+            guard let t = Data(hexString: s.tag), t.count == 32, let b = Data(hexString: s.blind), b.count == 32 else { throw Refusal(message: "invalid note opening") }
+            ins += t + u64(s.amount) + b + u32(s.index)
         }
         var outs = Data()
         for p in outputs {
             guard let b = Data(hexString: p.blind), b.count == 32 else { throw Refusal(message: "invalid output opening") }
             outs += u64(p.amount) + b
         }
-        guard let proof = NoteSpend.prove(inputs: ins, inputCount: inputs.count, outputs: outs, outputCount: outputs.count, mint: UInt64(mint), burn: UInt64(burn), message: message)
-        else { throw Refusal(message: "these notes don't balance") }
+        let zero = Data(count: 32)
+        guard let proof = NoteSpend.prove(wireKey: spender?.wireKey ?? zero, device: spender?.device ?? zero, registry: try flat(spender?.registry ?? []),
+                                          registryCount: spender?.registry.count ?? 0, registryIndex: spender?.registryIndex ?? 0,
+                                          notes: try flat(spender?.notes ?? []), noteCount: spender?.notes.count ?? 0,
+                                          inputs: ins, inputCount: inputs.count, outputs: outs, outputCount: outputs.count, mint: UInt64(mint), burn: UInt64(burn), message: message)
+        else { throw Refusal(message: "no proof: a device not registered for this person, notes not theirs, or values that don't balance") }
         return proof.base64EncodedString()
     }
 
-    /// A payment: spends `spend` (1 to 8 notes), pays `outputs` (from payTo, 1 to 8) with one
-    /// transfer proof; `burn` names a pending burn issuance of `burnAmount` (then signAsAuthority).
-    public static func buildPay(assetId: String, beacon: Beacon, spend: [Spendable], outputs: [Paid], burn: String? = nil, burnAmount: Int64 = 0) throws -> Envelope {
+    /// Thrown when this device's leaf isn't in the registry (never registered, or suspended).
+    public struct NotRegistered: Error, LocalizedError { public var errorDescription: String? { "this device isn't registered (or was suspended)" } }
+
+    /// A payment: this device (deviceSecretHex, registered in `registry`) spends `spend` (1 to 8 of
+    /// the person's notes, from findMine against `tree`) and pays `outputs` (from payTo, 1 to 8) with
+    /// one transfer proof; `burn` names a pending burn issuance of `burnAmount` (then signAsAuthority).
+    /// The envelope names nullifiers and roots, never the notes spent.
+    public static func buildPay(assetId: String, beacon: Beacon, keys: WireKeys, deviceSecretHex: String, registry: [String], tree: [String],
+                                spend: [Owned], outputs: [Paid], burn: String? = nil, burnAmount: Int64 = 0) throws -> Envelope {
         guard (1...maxInputs).contains(spend.count) else { throw Refusal(message: "a payment spends 1 to 8 notes; pay yourself first to combine them") }
         guard (1...maxOutputs).contains(outputs.count) else { throw Refusal(message: "a payment makes 1 to 8 notes") }
+        guard let device = Data(hexString: deviceSecretHex), device.count == 32 else { throw Refusal(message: "a device secret is 32 bytes") }
+        guard let index = registry.firstIndex(of: deviceLeaf(deviceSecretHex: deviceSecretHex, keys: keys)) else { throw NotRegistered() }
         var d = try base(assetId: assetId, beacon: beacon)
-        d["inputs"] = spend.map { s -> [String: Any] in ["note_id": s.owned.noteId, "tag": s.owned.tag, "address": s.address] }
+        d["nullifiers"] = spend.map { $0.nullifier }
+        d["notes_root"] = try Membership.root(leaves: tree)
+        d["registry_root"] = try Membership.root(leaves: registry)
         d["outputs"] = outputs.map { $0.output }
         if let burn {
             guard isHex32(burn), burnAmount >= 1 else { throw Refusal(message: "burn is a pending issuance id and burnAmount its amount") }
             d["burn"] = burn
         } else if burnAmount != 0 { throw Refusal(message: "burnAmount needs its burn issuance") }
-        d["proof"] = try prove(spend, outputs, mint: 0, burn: burnAmount, message: transferMessage(envelope: ["op": "pay", "data": d]))
+        d["proof"] = try prove(Spender(wireKey: keys.wireKey, device: device, registry: registry, registryIndex: index, notes: tree), spend, outputs,
+                               mint: 0, burn: burnAmount, message: transferMessage(envelope: ["op": "pay", "data": d]))
         return withIds(["op": "pay", "data": d])
     }
 
@@ -263,7 +304,7 @@ public enum Notes {
         guard (1...maxOutputs).contains(outputs.count) else { throw Refusal(message: "a mint places its issuance into 1 to 8 notes") }
         var d = try base(assetId: assetId, beacon: beacon)
         d["issuance_id"] = issuanceId; d["outputs"] = outputs.map { $0.output }
-        d["proof"] = try prove([], outputs, mint: outputs.reduce(0) { $0 + $1.amount }, burn: 0, message: transferMessage(envelope: ["op": "mint", "data": d]))
+        d["proof"] = try prove(nil, [], outputs, mint: outputs.reduce(0) { $0 + $1.amount }, burn: 0, message: transferMessage(envelope: ["op": "mint", "data": d]))
         return try signAsAuthority(tenant: tenant, envelope: ["op": "mint", "data": d], sign: sign)
     }
 
@@ -275,17 +316,17 @@ public enum Notes {
         return withIds(out)
     }
 
-    private static func pick(_ mine: [Spendable], _ amount: Int64) throws -> ([Spendable], Int64) {
-        var spend: [Spendable] = []; var total: Int64 = 0
-        for m in mine.sorted(by: { $0.owned.amount > $1.owned.amount }) { if total >= amount || spend.count == maxInputs { break }; spend.append(m); total += m.owned.amount }
+    private static func pick(_ mine: [Owned], _ amount: Int64) throws -> ([Owned], Int64) {
+        var spend: [Owned] = []; var total: Int64 = 0
+        for m in mine.sorted(by: { $0.amount > $1.amount }) { if total >= amount || spend.count == maxInputs { break }; spend.append(m); total += m.amount }
         guard total >= amount else {
-            throw Refusal(message: mine.reduce(0) { $0 + $1.owned.amount } >= amount ? "more than 8 notes needed: pay yourself first to combine them" : "insufficient funds")
+            throw Refusal(message: mine.reduce(0) { $0 + $1.amount } >= amount ? "more than 8 notes needed: pay yourself first to combine them" : "insufficient funds")
         }
         return (spend, total)
     }
 
     /// Picks notes (largest first) to pay `amount` to `payee`, with change to `changeAddress`.
-    public static func planPayment(mine: [Spendable], amount: Int64, payee: [String: Any], changeAddress: [String: Any]) throws -> (spend: [Spendable], outputs: [Paid]) {
+    public static func planPayment(mine: [Owned], amount: Int64, payee: [String: Any], changeAddress: [String: Any]) throws -> (spend: [Owned], outputs: [Paid]) {
         guard amount >= 1 else { throw Refusal(message: "an amount is a positive integer") }
         let (spend, total) = try pick(mine, amount)
         var outputs = [try payTo(address: payee, amount: amount)]
@@ -294,32 +335,35 @@ public enum Notes {
     }
 
     /// Picks notes to burn `amount` (a redemption): the change, a zero note when nothing is left. Pass burnAmount: amount to buildPay.
-    public static func planRedemption(mine: [Spendable], amount: Int64, changeAddress: [String: Any]) throws -> (spend: [Spendable], outputs: [Paid]) {
+    public static func planRedemption(mine: [Owned], amount: Int64, changeAddress: [String: Any]) throws -> (spend: [Owned], outputs: [Paid]) {
         guard amount >= 1 else { throw Refusal(message: "an amount is a positive integer") }
         let (spend, total) = try pick(mine, amount)
         return (spend, [try payTo(address: changeAddress, amount: total - amount)])
     }
 
-    /// What one device sends another of the same person's (DeviceLink.send): the receive seeds and their address.
-    public static func linkPayload(tenant: String, keys: NoteKeys, address: [String: Any]) throws -> [String: Any] {
-        guard str(address, "tenant") == tenant, str(address, "spend_pub") == keys.spendPubHex, str(address, "kem_pub") == keys.kemPubHex else { throw Refusal(message: "the address isn't these keys'") }
-        return ["kind": "shynotes-keys-v1", "tenant": tenant, "spend_seed": hex(keys.spend.rawRepresentation), "kem_seed": hex(keys.kemSeed), "address": address]
-    }
+    static let raSeal = "shynotes-wire-ra-seal-v1\0"
+    static func raAad(tenant: String, person: String) -> Data { Data("shynotes-wire-ra-half-v1\0\(tenant)\0\(person)".utf8) }
 
-    /// The new device's half: the keys and address from a link payload, checked against each other.
-    public static func fromLink(_ payload: [String: Any], tenant: String) throws -> (keys: NoteKeys, address: [String: Any]) {
-        guard str(payload, "kind") == "shynotes-keys-v1", str(payload, "tenant") == tenant,
-              let s = Data(hexString: str(payload, "spend_seed")), s.count == 32, let k = Data(hexString: str(payload, "kem_seed")), k.count == 64,
-              let a = payload["address"] as? [String: Any] else { throw Refusal(message: "not this app's notes keys") }
-        let keys = try NoteKeys(spendSeed: s, kemSeed: k)
-        guard str(a, "tenant") == tenant, str(a, "spend_pub") == keys.spendPubHex, str(a, "kem_pub") == keys.kemPubHex, str(a, "spend_point") == keys.spendPointHex
-        else { throw Refusal(message: "the address isn't these keys'") }
-        return (keys, a)
+    /// Opens the RA's half sealed to a one-time ML-KEM-768 key (its 64-byte seed).
+    static func openRaHalf(_ sealed: [String: Any], oneTimeSeed: Data, tenant: String, person: String) throws -> String {
+        guard let ct = Data(base64Encoded: str(sealed, "kem_ct")), ct.count == WireKeys.kemCiphertextBytes, let iv = Data(base64Encoded: str(sealed, "iv")), iv.count == 12,
+              let box = Data(base64Encoded: str(sealed, "ct")), box.count == 48 else { throw Refusal(message: "unexpected RA response") }
+        let ss: Data
+        if #available(iOS 26.0, macOS 26.0, *) {
+            ss = try MLKEM768.PrivateKey(seedRepresentation: oneTimeSeed, publicKey: nil).decapsulate(ct).withUnsafeBytes { Data($0) }
+        } else {
+            ss = try MLDSAJavaScript.shared.kemDecapsulate(seed: oneTimeSeed, cipherText: ct)
+        }
+        do {
+            let sealedBox = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: iv), ciphertext: box.prefix(32), tag: box.suffix(16))
+            return hex(try AES.GCM.open(sealedBox, using: SymmetricKey(data: sha256(Data(raSeal.utf8) + ss)), authenticating: raAad(tenant: tenant, person: person)))
+        } catch { throw Refusal(message: "the RA's half didn't open: not sealed to this device") }
     }
 }
 
-/// The enclave's /notes/address and the consumer server's notes routes
-/// (twoListRoutes core "notes": beacon, assets, records, issuances, submit).
+/// The enclave's /notes/wire and /notes/address, and the consumer server's notes routes
+/// (twoListRoutes core "notes": beacon, assets, records, tree, nullifiers, issuances, registry,
+/// submit; reconcilingAuthority wire-half).
 public final class NotesClient: @unchecked Sendable {
     private let base: String
     private let prefix: String
@@ -331,16 +375,52 @@ public final class NotesClient: @unchecked Sendable {
         self.prefix = prefix; self.session = session; self.headers = headers
     }
 
-    /// A reusable receive address; `enrollment` is for Notes.receiveScope(tenant) and keys.spendPubHex.
-    public func requestReceiveAddress(gateBase: String, ledger: String, tenant: String, keys: NoteKeys, enrollment: ScopeAttestation) async throws -> [String: Any] {
-        let proof = try keys.spend.signature(for: Data(Notes.addressRequestMessage(tenant: tenant, kemPubHex: keys.kemPubHex, spendPointHex: keys.spendPointHex).utf8)).base64EncodedString()
+    /// How a call reaches the enclave: (path, JSON body) -> (status, JSON). /notes/wire is served
+    /// only over Oblivious HTTP: use `sealedEnclave`.
+    public typealias Enclave = @Sendable (String, [String: Any]) async throws -> (Int, [String: Any])
+
+    /// An Enclave that seals each call to the enclave's OHTTP key configuration and posts it to
+    /// gateBase + "/ohttp".
+    public static func sealedEnclave(gateBase: String, keyConfig: Data, session: URLSession = .shared) -> Enclave {
+        let gate = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
+        return { path, body in
+            guard let url = URL(string: gate + path), let gateway = URL(string: gate + "/ohttp") else { throw EnclaveAttestationError.invalidURL }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, response) = try await ObliviousHTTP.send(req, config: keyConfig, gateway: gateway, session: session)
+            return (response.statusCode, (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])
+        }
+    }
+
+    /// The person's wire keys from the two halves. proof: the tenant's identity source for
+    /// "<tenant>/notes/wire" (["id_token": ...] on sign-in tenants, a Didit device proof on Didit tenants).
+    public func fetchWireKey(enclave: Enclave, ledger: String, tenant: String, proof: [String: Any]) async throws -> WireKeys {
+        var seed = Data(count: 64)
+        let status = seed.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 64, $0.baseAddress!) }
+        guard status == errSecSuccess else { throw Notes.Refusal(message: "no randomness") }
+        let kemPub = Notes.hex(try DeviceLink.kemPublicKey(seed: seed))
+        var body = proof; body["ledger"] = ledger; body["tenant"] = tenant; body["kem_pub"] = kemPub
+        let (code, out) = try await enclave("/notes/wire", body)
+        guard (200..<300).contains(code) else { throw Notes.Refusal(message: out["error"] as? String ?? "Enclave HTTP \(code)") }
+        guard let half = out["half"] as? String, let ticket = out["ticket"] as? [String: Any], ticket["tenant"] as? String == tenant,
+              ticket["kem_pub"] as? String == kemPub, let person = ticket["person"] as? String, Data(hexString: person)?.count == 32
+        else { throw Notes.Refusal(message: "unexpected wire key response") }
+        let sealed = try await call("/wire-half", body: ["ticket": ticket], authorized: false) as? [String: Any] ?? [:]
+        return try WireKeys(wireKey: try Notes.wireKey(enclaveHalfHex: half, raHalfHex: try Notes.openRaHalf(sealed, oneTimeSeed: seed, tenant: tenant, person: person)))
+    }
+
+    /// The person's receive address; `enrollment` is for Notes.receiveScope(tenant) and keys.addressPubHex.
+    public func requestReceiveAddress(gateBase: String, ledger: String, tenant: String, keys: WireKeys, enrollment: ScopeAttestation) async throws -> [String: Any] {
+        let proof = try keys.addressKey.signature(for: Data(Notes.addressRequestMessage(tenant: tenant, kemPubHex: keys.kemPubHex, spendPointHex: keys.spendPointHex).utf8)).base64EncodedString()
         let gate = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
         let (status, out) = try await send(URL(string: gate + "/notes/address"), body: [
-            "ledger": ledger, "tenant": tenant, "kem_pub": keys.kemPubHex, "spend_pub": keys.spendPubHex, "spend_point": keys.spendPointHex,
+            "ledger": ledger, "tenant": tenant, "kem_pub": keys.kemPubHex, "spend_pub": keys.addressPubHex, "spend_point": keys.spendPointHex,
             "identity_hash": enrollment.identityHash, "idv_attestation_sig": enrollment.signatureBase64, "proof": proof,
         ], authorized: false)
         guard (200..<300).contains(status), let address = out as? [String: Any] else { throw Notes.Refusal(message: (out as? [String: Any])?["error"] as? String ?? "Enclave HTTP \(status)") }
-        guard address["spend_pub"] as? String == keys.spendPubHex, address["spend_point"] as? String == keys.spendPointHex, address["kem_pub"] as? String == keys.kemPubHex else { throw Notes.Refusal(message: "unexpected address response") }
+        guard address["spend_point"] as? String == keys.spendPointHex, address["kem_pub"] as? String == keys.kemPubHex else { throw Notes.Refusal(message: "unexpected address response") }
         return address
     }
 
@@ -357,8 +437,9 @@ public final class NotesClient: @unchecked Sendable {
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, try? JSONSerialization.jsonObject(with: data))
     }
 
-    private func call(_ path: String, body: Any? = nil) async throws -> Any? {
-        let (status, out) = try await send(URL(string: base + prefix + path), body: body)
+    /// The RA half asks for no sign-in (authorized: false): it would hand the RA account -> pseudonym.
+    private func call(_ path: String, body: Any? = nil, authorized: Bool = true) async throws -> Any? {
+        let (status, out) = try await send(URL(string: base + prefix + path), body: body, authorized: authorized)
         guard (200..<300).contains(status) else { throw Notes.Refusal(message: (out as? [String: Any])?["error"] as? String ?? "HTTP \(status)") }
         return out
     }
@@ -376,54 +457,42 @@ public final class NotesClient: @unchecked Sendable {
         if let s = o["records"] as? String { return (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any] ?? [:] }
         return o["records"] as? [String: Any] ?? [:]
     }
+    /// The note tree's leaves.
+    public func tree(assetId: String) async throws -> [String] { (try await call("/tree/\(id(assetId))") as? [String: Any])?["leaves"] as? [String] ?? [] }
+    /// Spent nullifiers.
+    public func nullifiers(assetId: String) async throws -> Set<String> { Set(try await call("/nullifiers/\(id(assetId))") as? [String] ?? []) }
+    /// The tenant's member registry leaves.
+    public func registry() async throws -> [String] { (try await call("/registry") as? [String: Any])?["leaves"] as? [String] ?? [] }
     public func issuances(assetId: String) async throws -> [[String: Any]] { try await call("/issuances/\(id(assetId))") as? [[String: Any]] ?? [] }
     public func submit(_ envelope: [String: Any]) async throws -> [String: Any] { try await call("/submit", body: envelope) as? [String: Any] ?? [:] }
-    /// This device's notes of an asset.
-    public func mine(assetId: String, keys: NoteKeys) async throws -> [Notes.Owned] { Notes.findMine(records: try await records(assetId: assetId), keys: keys) }
+    /// The person's unspent notes of an asset, with the tree they were found in (pass it to Notes.buildPay).
+    public func mine(assetId: String, keys: WireKeys) async throws -> (notes: [Notes.Owned], tree: [String]) {
+        let tree = try await tree(assetId: assetId)
+        return (Notes.findMine(records: try await records(assetId: assetId), keys: keys, tree: tree, spent: try await nullifiers(assetId: assetId)), tree)
+    }
 }
 
-/// Keeps a payee's receive keys (both seeds) and its public receive address in
-/// this device's Keychain, one set per tenant (the iOS twin of Android's
-/// ReceiveKeyStore). Not part of ShywareWipe: the seeds are the money, and
-/// notes held under forgotten keys become unspendable.
-public struct KeychainNoteKeyStore: Sendable {
+/// This device's registered secret per tenant (a credential: if it is lost, register a new one;
+/// the old leaf can be suspended) and the person's public receive address, in the Keychain.
+public struct KeychainNoteDeviceStore: Sendable {
     let service: String
 
-    public init(appId: String) { service = "com.comission.shyware.\(appId).notekeys" }
+    public init(appId: String) { service = "com.comission.shyware.\(appId).notedevice" }
 
-    /// This tenant's keys, created and kept on first use.
-    public func keys(tenant: String) throws -> NoteKeys {
-        if let k = existing(tenant: tenant) { return k }
-        let k = NoteKeys()
-        try put("keys:\(tenant)", Data((Notes.hex(k.spend.rawRepresentation) + ":" + Notes.hex(k.kemSeed)).utf8))
-        return k
+    /// This tenant's device secret (hex), created and kept on first use.
+    public func secret(tenant: String) throws -> String {
+        if let s = existing(tenant: tenant) { return s }
+        let s = Notes.hex((0..<32).map { _ in UInt8.random(in: 0...255) })
+        try put("secret:\(tenant)", Data(s.utf8))
+        return s
     }
-
-    public func existing(tenant: String) -> NoteKeys? {
-        guard let raw = get("keys:\(tenant)").flatMap({ String(data: $0, encoding: .utf8) }) else { return nil }
-        let parts = raw.split(separator: ":").map(String.init)
-        guard parts.count == 2, let s = Data(hexString: parts[0]), let k = Data(hexString: parts[1]) else { return nil }
-        return try? NoteKeys(spendSeed: s, kemSeed: k)
+    public func existing(tenant: String) -> String? {
+        get("secret:\(tenant)").flatMap { String(data: $0, encoding: .utf8) }.flatMap { Data(hexString: $0)?.count == 32 ? $0 : nil }
     }
-
-    /// The receive address for these keys, kept with them (it is public).
-    public func saveAddress(_ address: [String: Any], tenant: String) throws {
-        try put("address:\(tenant)", try JSONSerialization.data(withJSONObject: address))
-    }
-
-    public func address(tenant: String) -> [String: Any]? {
-        get("address:\(tenant)").flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-    }
-
-    /// Keeps keys and their address another of the person's devices sent (Notes.fromLink).
-    public func adopt(keys: NoteKeys, address: [String: Any], tenant: String) throws {
-        try put("keys:\(tenant)", Data((Notes.hex(keys.spend.rawRepresentation) + ":" + Notes.hex(keys.kemSeed)).utf8))
-        try saveAddress(address, tenant: tenant)
-    }
-
-    /// Forgets the keys and address; notes still held under them become unspendable unless another device holds them.
+    public func saveAddress(_ address: [String: Any], tenant: String) throws { try put("address:\(tenant)", try JSONSerialization.data(withJSONObject: address)) }
+    public func address(tenant: String) -> [String: Any]? { get("address:\(tenant)").flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
     public func forget(tenant: String) {
-        for a in ["keys:\(tenant)", "address:\(tenant)"] {
+        for a in ["secret:\(tenant)", "address:\(tenant)"] {
             SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: a] as CFDictionary)
         }
     }
@@ -434,7 +503,6 @@ public struct KeychainNoteKeyStore: Sendable {
                                  kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly] as CFDictionary, nil)
         guard status == errSecSuccess else { throw Notes.Refusal(message: "Keychain write failed (\(status))") }
     }
-
     private func get(_ account: String) -> Data? {
         var item: CFTypeRef?
         guard SecItemCopyMatching([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account,
@@ -465,21 +533,31 @@ enum NoteSpend {
         return rc == 0 ? out : nil
     }
 
-    /// inputs: secret32 | tag32 | amount u64 LE | blind32 each; outputs: amount u64 LE | blind32 each.
-    static func prove(inputs: Data, inputCount: Int, outputs: Data, outputCount: Int, mint: UInt64, burn: UInt64, message: Data) -> Data? {
+    static func hash32(_ fn: (UnsafePointer<UInt8>?, UnsafePointer<UInt8>?, UnsafeMutablePointer<UInt8>?) -> Int32, _ a: Data, _ b: Data) -> Data? {
+        var out = Data(count: 32)
+        let rc = a.withUnsafeBytes { x in b.withUnsafeBytes { y in out.withUnsafeMutableBytes { o in fn(u(x), u(y), o.bindMemory(to: UInt8.self).baseAddress) } } }
+        return rc == 0 ? out : nil
+    }
+
+    /// inputs: tag32 | amount u64 LE | blind32 | index u32 LE each; outputs: amount u64 LE | blind32 each;
+    /// registry and notes: 32-byte leaves.
+    static func prove(wireKey: Data, device: Data, registry: Data, registryCount: Int, registryIndex: Int, notes: Data, noteCount: Int,
+                      inputs: Data, inputCount: Int, outputs: Data, outputCount: Int, mint: UInt64, burn: UInt64, message: Data) -> Data? {
         let seed = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
-        let proof: Data = inputs.withUnsafeBytes { ip in outputs.withUnsafeBytes { op in message.withUnsafeBytes { mp in seed.withUnsafeBytes { dp in
-            guard let out = shy_transfer_prove(u(ip), inputCount, u(op), outputCount, mint, burn, u(mp), message.count, u(dp)) else { return Data() }
+        let proof: Data = wireKey.withUnsafeBytes { w in device.withUnsafeBytes { dv in registry.withUnsafeBytes { rg in notes.withUnsafeBytes { nt in
+            inputs.withUnsafeBytes { ip in outputs.withUnsafeBytes { op in message.withUnsafeBytes { mp in seed.withUnsafeBytes { dp in
+            guard let out = shy_transfer_prove(u(w), u(dv), u(rg), registryCount, registryIndex, u(nt), noteCount, u(ip), inputCount, u(op), outputCount, mint, burn, u(mp), message.count, u(dp))
+            else { return Data() }
             let n = Int(UInt32(out[0]) | UInt32(out[1]) << 8 | UInt32(out[2]) << 16 | UInt32(out[3]) << 24)
             let d = Data(bytes: out + 4, count: n)
             shy_free(out, 4 + n)
-            return d } } } }
+            return d } } } } } } } }
         return proof.isEmpty ? nil : proof
     }
 
-    /// owners, ins: 32 bytes per input; outs: 32 bytes per output.
-    static func verify(proof: Data, owners: Data, ins: Data, inputCount: Int, outs: Data, outputCount: Int, mint: UInt64, burn: UInt64, message: Data) -> Bool {
-        proof.withUnsafeBytes { p in owners.withUnsafeBytes { o in ins.withUnsafeBytes { i in outs.withUnsafeBytes { x in message.withUnsafeBytes { m in
-            shy_transfer_verify(u(p), proof.count, u(o), u(i), inputCount, u(x), outputCount, mint, burn, u(m), message.count) == 1 } } } } }
+    /// nullifiers: 32 bytes per input; roots 32 bytes; outs: 32 bytes per output.
+    static func verify(proof: Data, nullifiers: Data, inputCount: Int, notesRoot: Data, registryRoot: Data, outs: Data, outputCount: Int, mint: UInt64, burn: UInt64, message: Data) -> Bool {
+        proof.withUnsafeBytes { p in nullifiers.withUnsafeBytes { n in notesRoot.withUnsafeBytes { nr in registryRoot.withUnsafeBytes { rr in outs.withUnsafeBytes { x in message.withUnsafeBytes { m in
+            shy_transfer_verify(u(p), proof.count, u(n), inputCount, u(nr), u(rr), u(x), outputCount, mint, burn, u(m), message.count) == 1 } } } } } }
     }
 }

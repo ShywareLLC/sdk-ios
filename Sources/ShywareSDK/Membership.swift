@@ -104,9 +104,18 @@ public enum Membership {
 
     /// A registration envelope {op: "register", data}. key/enrollment: a key the
     /// enclave attested for registrationScope of this secret's commitment.
-    public static func registration(secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon) throws -> [String: Any] {
+    /// pointHex: on a wire tenant, the person's spend point (WireKeys): the leaf
+    /// registered is then Notes.deviceLeaf, bound to the person.
+    public static func registration(secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon, pointHex: String? = nil) throws -> [String: Any] {
         let op = "register"
-        let c = try commitment(secretHex: secretHex)
+        let c: String
+        if let pointHex {
+            guard let d = Data(hexString: secretHex), d.count == 32, let p = Data(hexString: pointHex), p.count == 32, let l = NoteSpend.hash32(shy_device_leaf, d, p)
+            else { throw Notes.Refusal(message: "invalid device secret or spend point") }
+            c = hex(l)
+        } else {
+            c = try commitment(secretHex: secretHex)
+        }
         let n = hex(Data((0..<32).map { _ in UInt8.random(in: 0...255) }))
         let sig = try key.signature(for: registrationMessage(op: op, nonceHex: n, commitment: c))
         return ["op": op, "data": [
