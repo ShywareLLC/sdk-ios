@@ -68,6 +68,24 @@ final class NotesTests: XCTestCase {
         XCTAssertThrowsError(try Notes.planPayment(mine: mine, amount: 91, payee: address(bob), changeAddress: address(alice)))
     }
 
+    func testARecoveryMovesTheNamedNotesIntoOneNoteForTheNewAddress() throws {
+        let fresh = NoteKeys()
+        let inputs = [String(repeating: "01", count: 32), String(repeating: "02", count: 32)]
+        let r = try Notes.buildRecover(assetId: "usdce", beacon: beacon, inputs: inputs, amount: 100, address: address(fresh))
+        let d = r.envelope["data"] as! [String: Any]
+        XCTAssertEqual(r.envelope["op"] as? String, "recover")
+        XCTAssertEqual(d["inputs"] as? [String], inputs)
+        let outs = d["outputs"] as! [[String: Any]]
+        XCTAssertEqual(outs.count, 1)
+        XCTAssertEqual(outs[0]["amount"] as? Int64, 100)
+        XCTAssertEqual(r.noteIds, [Notes.noteId(beaconHex: String(repeating: "ab", count: 32), nonceHex: d["submission_nonce"] as! String, index: 0)])
+        let records: [String: Any] = ["submissions": [published(outs[0], r.noteIds[0])]]
+        XCTAssertEqual(Notes.findMine(records: records, keys: fresh).first?.amount, 100)
+        XCTAssertEqual(Notes.recoveryTargetMessage(tenant: "oneway", assetId: "usdce", identityHash: String(repeating: "e", count: 64), timestamp: 7),
+                       "shyware-recovery-target:v1:oneway/notes/usdce:\(String(repeating: "e", count: 64)):7")
+        XCTAssertThrowsError(try Notes.buildRecover(assetId: "usdce", beacon: beacon, inputs: [], amount: 1, address: address(fresh)))
+    }
+
     func testMintAndBurnCarryTheAuthoritySignature() throws {
         let alice = NoteKeys(), authority = VoterKey()
         let mint = try Notes.buildMint(tenant: "oneway", assetId: "usd", beacon: beacon, issuanceId: String(repeating: "0a", count: 32),

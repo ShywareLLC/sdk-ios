@@ -229,6 +229,22 @@ public enum Notes {
         return ["scoping_id": assetId, "submission_nonce": randomHex(), "beacon_block_hash": hash, "beacon_block_height": beacon.height]
     }
 
+    /// What a device signs to ask the RA which of its person's notes to recover.
+    public static func recoveryTargetMessage(tenant: String, assetId: String, identityHash: String, timestamp: Int64) -> String {
+        "shyware-recovery-target:v1:\(tenant)/notes/\(assetId):\(identityHash):\(timestamp)"
+    }
+
+    /// A recovery of a lost phone's notes (op "recover"): `inputs` (live note ids the RA named)
+    /// into one note for `address` (this device's new one). NotesClient.recoverNotes adds
+    /// data.recovery_authorization once the enclave and the RA approve it.
+    public static func buildRecover(assetId: String, beacon: Beacon, inputs: [String], amount: Int64, address: [String: Any]) throws -> Envelope {
+        guard !inputs.isEmpty, inputs.count <= 32, inputs.allSatisfy({ $0.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil }) else { throw Refusal(message: "a recovery moves 1 to 32 notes") }
+        var d = try base(assetId: assetId, beacon: beacon)
+        d["inputs"] = inputs
+        d["outputs"] = [try payTo(address: address, amount: amount)]
+        return withIds(["op": "recover", "data": d])
+    }
+
     private static func withIds(_ envelope: [String: Any]) -> Envelope {
         let d = envelope["data"] as? [String: Any] ?? [:]
         let count = (d["outputs"] as? [Any])?.count ?? 0
@@ -355,6 +371,62 @@ public final class NotesClient: @unchecked Sendable {
     public func submit(_ envelope: [String: Any]) async throws -> [String: Any] { try await call("/submit", body: envelope) as? [String: Any] ?? [:] }
     /// This device's notes of an asset.
     public func mine(assetId: String, keys: NoteKeys) async throws -> [Notes.Owned] { Notes.findMine(records: try await records(assetId: assetId), keys: keys) }
+
+    /// Registers a receive address with the tenant's reconciling authority (mounted at this
+    /// prefix), so notes paid to it can be recovered after a lost phone. Once per address,
+    /// with the enrollment it was issued from.
+    @discardableResult
+    public func registerAddress(_ address: [String: Any], enrollment: ScopeAttestation) async throws -> [String: Any] {
+        try await call("/recovery/address", body: ["address": address, "identity_hash": enrollment.identityHash, "idv_attestation_sig": enrollment.signatureBase64]) as? [String: Any] ?? [:]
+    }
+
+    public struct Recovered: Sendable { public let noteIds: [String]; public let inputs: [String]; public let amount: Int64 }
+
+    /// After a lost phone: moves the person's notes of `assetId` to `address` (this device's,
+    /// issued from `enrollment` for the same identity). The RA names the notes by id, the
+    /// enclave approves the exact move after the Didit credential proves the person, the RA
+    /// co-signs, and the gate and the chain check both. Public assets only. Nil when nothing
+    /// is linked.
+    public func recoverNotes(gateBase: String, ledger: String, tenant: String, assetId: String, device: DiditDevice,
+                             keys: NoteKeys, address: [String: Any], enrollment: ScopeAttestation) async throws -> Recovered? {
+        guard address["spend_pub"] as? String == keys.spendPubHex else { throw Notes.Refusal(message: "the address isn't these keys'") }
+        let ts = Int64(Date().timeIntervalSince1970)
+        let sig = try keys.spend.signature(for: Data(Notes.recoveryTargetMessage(tenant: tenant, assetId: assetId, identityHash: enrollment.identityHash, timestamp: ts).utf8)).base64EncodedString()
+        let (tStatus, tOut) = try await send(URL(string: base + prefix + "/recovery/target"), body: [
+            "scoping_id": assetId, "identity_hash": enrollment.identityHash, "device_pub_key": keys.spendPubHex,
+            "idv_attestation_sig": enrollment.signatureBase64, "timestamp": ts, "device_sig": sig] as [String: Any])
+        if tStatus == 404 { return nil }
+        guard (200..<300).contains(tStatus), let target = tOut as? [String: Any] else { throw Notes.Refusal(message: (tOut as? [String: Any])?["error"] as? String ?? "HTTP \(tStatus)") }
+        let notes = (try await records(assetId: assetId))["submissions"] as? [[String: Any]] ?? []
+        var live: [String: [String: Any]] = [:]
+        for n in notes { if let id = n["submission_id"] as? String { live[id] = n } }
+        let inputs = Array(((target["note_ids"] as? [String]) ?? []).filter { live[$0] != nil }.prefix(32))
+        if inputs.isEmpty { return nil }
+        var amount: Int64 = 0
+        for id in inputs {
+            guard let a = ((live[id]?["payload"] as? [String: Any])?["amount"] as? NSNumber)?.int64Value else { throw Notes.Refusal(message: "only a public asset's notes can be recovered") }
+            amount += a
+        }
+        let built = try Notes.buildRecover(assetId: assetId, beacon: try await beacon(), inputs: inputs, amount: amount, address: address)
+        var envelope = built.envelope
+        var d = envelope["data"] as? [String: Any] ?? [:]
+        let scope = "\(tenant)/notes/\(assetId)"
+        var body: [String: Any] = try TenantEnrollment.deviceProof(device: device, devicePubHex: keys.spendPubHex, scope: scope)
+        body["ledger"] = ledger; body["scope"] = scope; body["op"] = "recover"; body["voter_pub_key"] = keys.spendPubHex
+        body["data"] = ["scoping_id": assetId, "identity_hash": enrollment.identityHash, "inputs": inputs,
+                        "submission_nonce": d["submission_nonce"] ?? "", "beacon_block_hash": d["beacon_block_hash"] ?? "",
+                        "outputs_hash": Notes.outputsHash(d["outputs"] as? [[String: Any]] ?? [])] as [String: Any]
+        let gate = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
+        let (aStatus, aOut) = try await send(URL(string: gate + "/recovery/tenant/authorize"), body: body, authorized: false)
+        guard (200..<300).contains(aStatus), var approval = aOut as? [String: Any] else { throw Notes.Refusal(message: (aOut as? [String: Any])?["error"] as? String ?? "Enclave HTTP \(aStatus)") }
+        let co = try await call("/recovery/cosign", body: approval) as? [String: Any] ?? [:]
+        approval["reconciliation_signature"] = co["reconciliation_signature"]
+        approval["chain_reconciliation_signature"] = co["chain_reconciliation_signature"]
+        d["recovery_authorization"] = approval
+        envelope["data"] = d
+        _ = try await submit(envelope)
+        return Recovered(noteIds: built.noteIds, inputs: inputs, amount: amount)
+    }
 }
 
 /// Keeps a payee's receive keys (both seeds) and its public receive address in
