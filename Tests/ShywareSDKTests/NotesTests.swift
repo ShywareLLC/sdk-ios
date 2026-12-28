@@ -9,7 +9,7 @@ final class NotesTests: XCTestCase {
     private let beacon = Notes.Beacon(hash: String(repeating: "AB", count: 32), height: 41)
 
     private func address(_ k: NoteKeys) -> [String: Any] {
-        ["tenant": "oneway", "kem_pub": k.kemPubHex, "spend_pub": k.spendPubHex, "holder": "aG9sZGVy", "sig": "c2ln"]
+        ["tenant": "oneway", "kem_pub": k.kemPubHex, "spend_pub": k.spendPubHex, "spend_point": k.spendPointHex, "holder": "aG9sZGVy", "sig": "c2ln"]
     }
     private func published(_ o: [String: Any], _ id: String) -> [String: Any] {
         ["submission_id": id, "payload": ["amount": o["amount"]!, "kem_ct": o["kem_ct"]!], "owner_hash": o["owner_hash"]!]
@@ -20,14 +20,20 @@ final class NotesTests: XCTestCase {
             let k = try NoteKeys(spendSeed: Data(repeating: 7, count: 32), kemSeed: Data(repeating: 7, count: 64), engine: engine)
             XCTAssertEqual(sha256Hex(k.kemPublicKey), "c12e9e39db6758fc2ba63a638785b04f8efe3d7df23ba09803b4e39ba2fbc707")
             XCTAssertTrue(sha256Hex(k.spend.publicKey.rawRepresentation).hasPrefix("d3a1e51e"))
+            XCTAssertEqual(Notes.hex(k.spendSecret), sha256Hex(Data("shynotes-spend-secret-v1\0".utf8) + Data(repeating: 7, count: 32)))
         }
+        // Spend point and owner (Poseidon2), pinned by the crate, core, web and Android.
+        let point = Notes.hex(NoteSpend.point(Data(repeating: 7, count: 32)))
+        XCTAssertEqual(point, "cb4c62575402824c8212726f02a3f26119ce001f54211a5fd9dd4c0b5cbcb04b")
+        XCTAssertEqual(Notes.noteOwner(spendPointHex: point, tagHex: String(repeating: "09", count: 32)), "d6b1372c8724b91ff4f3ce172fdf90233961d45bae92e8646a618a17dbe9f41c")
         let a: [String: Any] = ["tenant": "oneway", "kem_pub": String(repeating: "ab", count: 1184), "spend_pub": String(repeating: "cd", count: 1952), "holder": "aG9sZGVy", "sig": "x"]
         let env: [String: Any] = ["op": "pay", "data": [
             "scoping_id": "usd", "submission_nonce": String(repeating: "22", count: 32), "beacon_block_hash": String(repeating: "11", count: 32),
             "inputs": [["note_id": String(repeating: "01", count: 32)]],
             "outputs": [["amount": 5, "kem_ct": "Y3Q=", "owner_hash": String(repeating: "ee", count: 32), "address": a]],
             "burn": String(repeating: "0b", count: 32)] as [String: Any]]
-        XCTAssertEqual(Notes.hex(Notes.message(tenant: "oneway", envelope: env)), "3fbd19ca1402e22a3db87d07d554aab218fa31f98bcfd658635f18a3a65a3050")
+        XCTAssertEqual(Notes.hex(Notes.message(tenant: "oneway", envelope: env)), "9fbc150e697b4177f8099023a284650ef984e5b30a943c2298c99f51a5c87d10")
+        XCTAssertEqual(Notes.hex(Notes.payMessage(envelope: env)), "97408d44a29a61f15f4b0f5e7ad489713da3333f68346656060eef3f90b52e32")
         XCTAssertEqual(Notes.noteId(beaconHex: String(repeating: "11", count: 32), nonceHex: String(repeating: "22", count: 32), index: 1),
                        sha256Hex(Data(repeating: 0x11, count: 32) + Data(repeating: 0x22, count: 32) + Data([0, 0, 0, 1])))
     }
@@ -53,9 +59,11 @@ final class NotesTests: XCTestCase {
         let pay = try Notes.buildPay(tenant: "oneway", assetId: "usd", beacon: beacon, spend: plan.spend, outputs: plan.outputs)
         let d = pay.envelope["data"] as! [String: Any]
         XCTAssertEqual(d["beacon_block_hash"] as? String, String(repeating: "ab", count: 32))
-        let m = Notes.message(tenant: "oneway", envelope: pay.envelope)
-        let sigs = d["signatures"] as! [String]
-        XCTAssertTrue(alice.spend.publicKey.isValidSignature(Data(base64Encoded: sigs[0])!, for: m))
+        let proof = Data(base64Encoded: d["proof"] as! String)!
+        let owners = plan.spend.map { Data(hexString: $0.owned.note["owner_hash"] as! String)! }
+        XCTAssertTrue(NoteSpend.verify(proof: proof, owners: owners, message: Notes.payMessage(envelope: pay.envelope)))
+        XCTAssertFalse(NoteSpend.verify(proof: proof, owners: Array(owners.prefix(1)), message: Notes.payMessage(envelope: pay.envelope)))
+        XCTAssertNil(d["signatures"])
         XCTAssertEqual(pay.noteIds.count, 2)
         XCTAssertThrowsError(try Notes.planPayment(mine: mine, amount: 91, payee: address(bob), changeAddress: address(alice)))
     }
@@ -74,7 +82,8 @@ final class NotesTests: XCTestCase {
         let d = cosigned.envelope["data"] as! [String: Any]
         let m = Notes.message(tenant: "oneway", envelope: cosigned.envelope)
         XCTAssertTrue(authority.publicKey.isValidSignature(Data(base64Encoded: d["authority_sig"] as! String)!, for: m))
-        XCTAssertTrue(alice.spend.publicKey.isValidSignature(Data(base64Encoded: (d["signatures"] as! [String])[0])!, for: m))
+        XCTAssertTrue(NoteSpend.verify(proof: Data(base64Encoded: d["proof"] as! String)!, owners: [Data(hexString: owned.note["owner_hash"] as! String)!],
+                                       message: Notes.payMessage(envelope: cosigned.envelope)))
     }
 
     func testKeychainStoreKeepsTheSameKeysAndAddress() throws {
@@ -110,7 +119,8 @@ final class NotesTests: XCTestCase {
             "outputs": [["amount": 5, "kem_ct": "Y3Q=", "owner_hash": String(repeating: "ee", count: 32), "address": a,
                          "commitment": String(repeating: "aa", count: 32), "amount_ct": "zIR6ewxby7M="]],
             "burn": String(repeating: "0b", count: 32)] as [String: Any]]
-        XCTAssertEqual(Notes.hex(Notes.message(tenant: "oneway", envelope: env)), "290d410d26537aef42538b12b90569b56cbc6dd8ce5b876c721b89cba300e922")
+        XCTAssertEqual(Notes.hex(Notes.message(tenant: "oneway", envelope: env)), "99e9ada725224e794ea9623349ba9bf7311b52956c5a8313fa944c7817ddeca0")
+        XCTAssertEqual(Notes.hex(Notes.payMessage(envelope: env)), "a9935f18c9c467a364e245901ba522f58da1d46a0cc770a006e6fa6fc180086b")
     }
 
     func testACommittedPayeeOpensItsNoteAndSpendsItWithTheOpening() throws {

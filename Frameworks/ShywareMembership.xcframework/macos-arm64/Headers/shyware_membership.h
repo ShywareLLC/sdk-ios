@@ -14,3 +14,9 @@ void shy_commitment(const uint8_t *secret, uint32_t weight, uint8_t *out32);
 void shy_tag(const uint8_t *secret, const uint8_t *poll, size_t poll_len, uint8_t *out32);
 uint8_t *shy_prove(const uint8_t *secret, uint32_t weight, const uint8_t *leaves, size_t n, size_t index,
                    const uint8_t *poll, size_t poll_len, const uint8_t *msg, size_t msg_len, const uint8_t *seed);
+
+// Note spends (src/notes.rs).
+void shy_note_point(const uint8_t *secret, uint8_t *out32);
+int32_t shy_note_owner(const uint8_t *point, const uint8_t *tag, uint8_t *out32);
+uint8_t *shy_note_prove(const uint8_t *secrets, const uint8_t *tags, size_t n, const uint8_t *msg, size_t msg_len, const uint8_t *seed);
+int32_t shy_note_verify(const uint8_t *proof, size_t proof_len, const uint8_t *owners, size_t n, const uint8_t *msg, size_t msg_len);
