@@ -412,6 +412,11 @@ public actor VotingClient {
         public var errorDescription: String? { "Your membership is being registered on the ledger; try again in a minute" }
     }
 
+    /// This person's membership is registered from another device; ensureMembership(userId:replace: true) moves it here.
+    public struct MembershipElsewhere: Error, LocalizedError {
+        public var errorDescription: String? { "Your membership is on another device; move it to this one to vote in this poll here" }
+    }
+
     private func membershipSecret(for userId: String) throws -> String {
         let account = "membership-secret:\(userId)"
         if let data = voterKeyStore.data(account: account), let s = String(data: data, encoding: .utf8), s.count == 64 { return s }
@@ -427,9 +432,12 @@ public actor VotingClient {
     /// replaces it; the relay, as reconciling authority, approves the
     /// replacement for the same enrolled identity. Returns true once this
     /// device's commitment is on the ledger; false while a registration it
-    /// just sent waits for the next release.
+    /// just sent waits for the next release. A member holds one commitment:
+    /// a person registered from another device gets MembershipElsewhere
+    /// unless `replace` (the person's choice to move it here; the other
+    /// device stops proving).
     @discardableResult
-    public func ensureMembership(userId: String) async throws -> Bool {
+    public func ensureMembership(userId: String, replace: Bool = false) async throws -> Bool {
         guard (try? manifest.ledgerTenant()) == nil else {
             throw ShywareError.invalidInput("A tenant's members register through its server (twoListRoutes core membership)")
         }
@@ -445,6 +453,7 @@ public actor VotingClient {
                                                   identityKeyHex: device.identityKeyHex, voterPubKeyHex: TenantBallot.pubHex(key),
                                                   pollId: Membership.thumbprintScope)
         let op = (registry.members ?? []).contains(a.identityHash) ? "replace" : "register"
+        if op == "replace" && !replace { throw MembershipElsewhere() }
         let beacon = try await fetchBeacon()
         let envelope = try Membership.registration(op: op, secretHex: secret, key: key,
             enrollment: ScopeAttestation(identityHash: a.identityHash, signatureHex: Self.hex(a.signature), signedScope: Membership.thumbprintScope),
