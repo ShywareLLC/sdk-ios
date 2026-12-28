@@ -397,10 +397,13 @@ public final class NotesClient: @unchecked Sendable {
             "idv_attestation_sig": enrollment.signatureBase64, "timestamp": ts, "device_sig": sig] as [String: Any])
         if tStatus == 404 { return nil }
         guard (200..<300).contains(tStatus), let target = tOut as? [String: Any] else { throw Notes.Refusal(message: (tOut as? [String: Any])?["error"] as? String ?? "HTTP \(tStatus)") }
-        let notes = (try await records(assetId: assetId))["submissions"] as? [[String: Any]] ?? []
+        let recs = try await records(assetId: assetId)
+        let notes = recs["submissions"] as? [[String: Any]] ?? []
         var live: [String: [String: Any]] = [:]
         for n in notes { if let id = n["submission_id"] as? String { live[id] = n } }
-        let inputs = Array(((target["note_ids"] as? [String]) ?? []).filter { live[$0] != nil }.prefix(32))
+        // Notes this phone already holds stay where they are (a person's other phones aren't lost).
+        let held = Set(Notes.findMine(records: recs, keys: keys).compactMap { $0.note["submission_id"] as? String })
+        let inputs = Array(((target["note_ids"] as? [String]) ?? []).filter { live[$0] != nil && !held.contains($0) }.prefix(32))
         if inputs.isEmpty { return nil }
         var amount: Int64 = 0
         for id in inputs {
