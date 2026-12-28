@@ -397,6 +397,74 @@ public actor VotingClient {
         ])
         try voterKeyStore.saveData(record, account: "device-secret:\(userId)")
         EnrollmentSecretStore.clear(for: userId)
+        // The member registry (zk polls), registered at the scan; a failure
+        // here is retried by the first zk cast.
+        if (try? manifest.ledgerTenant()) == nil { _ = try? await ensureMembership(userId: userId) }
+    }
+
+    // MARK: - Member registry (zk polls; core domain/state/membership.go)
+
+    private struct MembershipRegistry: Decodable { let leaves: [String]?; let members: [String]? }
+    private struct Queued: Decodable { let queued: Bool? }
+
+    /// This device's registration was sent and is not on the ledger yet; cast again shortly.
+    public struct MembershipPending: Error, LocalizedError {
+        public var errorDescription: String? { "Your membership is being registered on the ledger; try again in a minute" }
+    }
+
+    private func membershipSecret(for userId: String) throws -> String {
+        let account = "membership-secret:\(userId)"
+        if let data = voterKeyStore.data(account: account), let s = String(data: data, encoding: .utf8), s.count == 64 { return s }
+        let s = Membership.newSecret()
+        try voterKeyStore.saveData(Data(s.utf8), account: account)
+        return s
+    }
+
+    /// Registers this device's membership commitment (Thumbprint's own
+    /// ledger): a 32-byte secret made here and never sent, its commitment
+    /// published in the registry through the gate. A member whose
+    /// registration is on the ledger under another secret (a lost phone)
+    /// replaces it; the relay, as reconciling authority, approves the
+    /// replacement for the same enrolled identity. Returns true once this
+    /// device's commitment is on the ledger; false while a registration it
+    /// just sent waits for the next release.
+    @discardableResult
+    public func ensureMembership(userId: String) async throws -> Bool {
+        guard (try? manifest.ledgerTenant()) == nil else {
+            throw ShywareError.invalidInput("A tenant's members register through its server (twoListRoutes core membership)")
+        }
+        guard let enclaveClient else { throw ShywareError.invalidManifest("identity.attestation_service_base_url is not configured") }
+        guard let device = deviceSecret(for: userId) else {
+            throw ShywareError.invalidInput("This device isn't enrolled; verify your identity on it first")
+        }
+        let secret = try membershipSecret(for: userId)
+        let registry: MembershipRegistry = try await get("/membership")
+        if (registry.leaves ?? []).contains(try Membership.commitment(secretHex: secret)) { return true }
+        let key = VoterKey()
+        let a = try await enclaveClient.attestKey(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
+                                                  identityKeyHex: device.identityKeyHex, voterPubKeyHex: TenantBallot.pubHex(key),
+                                                  pollId: Membership.thumbprintScope)
+        let op = (registry.members ?? []).contains(a.identityHash) ? "replace" : "register"
+        let beacon = try await fetchBeacon()
+        let envelope = try Membership.registration(op: op, secretHex: secret, key: key,
+            enrollment: ScopeAttestation(identityHash: a.identityHash, signatureHex: Self.hex(a.signature), signedScope: Membership.thumbprintScope),
+            beacon: TenantBallot.Beacon(hash: beacon.hash, height: beacon.height))
+        let _: Queued = try await post("/membership/register", body: envelope)
+        return false
+    }
+
+    /// A zk cast's proof for this key and nonce; MembershipPending while the registration waits.
+    private func membershipProof(pollId: String, voterPubHex: String, nonce: String) async throws -> [String: Any] {
+        guard let userId = attestingUserId else { throw ShywareError.invalidInput("Sign in to vote in this poll") }
+        let secret = try membershipSecret(for: userId)
+        let registry: MembershipRegistry = try await get("/membership")
+        let leaves = registry.leaves ?? []
+        if leaves.contains(try Membership.commitment(secretHex: secret)) {
+            let p = try Membership.prove(secretHex: secret, leaves: leaves, expectedRoot: nil, pollId: pollId, voterPubHex: voterPubHex, nonceHex: nonce)
+            return ["root": p.root, "tag": p.tag, "proof": p.proofBase64]
+        }
+        try await ensureMembership(userId: userId)
+        throw MembershipPending()
     }
 
     private func deviceSecret(for userId: String) -> (deviceId: String, secretHex: String, identityKeyHex: String)? {
@@ -661,6 +729,9 @@ public actor VotingClient {
         // `input` is accepted for interface stability but not otherwise used —
         // the enclave, not this device, is the party attesting the keypair.
         _ = input
+        if (try? manifest.ledgerTenant()) == nil, (try? await getPoll(pollId))?.zk == true {
+            data["membership"] = try await membershipProof(pollId: pollId, voterPubHex: voterPubKeyHex, nonce: nonce)
+        }
         // No didit_session_id on the ballot: it would be public on the ledger.
         if let attestation = try await attestBallotKey(pollId: pollId, voterPubKeyHex: voterPubKeyHex, diditSessionId: diditSessionId) {
             data["idv_attestation_sig"] = attestation.signature.base64EncodedString()

@@ -428,13 +428,15 @@ public struct Poll: Codable, Sendable {
     public let startTime: Int64
     public let endTime: Int64
     public let status: String
+    /// A zk poll: casts prove membership in the member registry (one tag per member).
+    public let zk: Bool?
     enum CodingKeys: String, CodingKey {
         case pollId = "poll_id"
         case question, options
         case votingMethod = "voting_method"
         case startTime = "start_time"
         case endTime = "end_time"
-        case status
+        case status, zk
     }
 }
 
