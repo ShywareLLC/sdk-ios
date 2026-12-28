@@ -345,6 +345,12 @@ public enum Notes {
     static func raAad(tenant: String, person: String) -> Data { Data("shynotes-wire-ra-half-v1\0\(tenant)\0\(person)".utf8) }
 
     /// Opens the RA's half sealed to a one-time ML-KEM-768 key (its 64-byte seed).
+    /// The ML-KEM-768 public key of a one-time seed (64 bytes), the key the RA seals its half to.
+    static func oneTimeKemPublicKey(seed: Data) throws -> Data {
+        if #available(iOS 26.0, macOS 26.0, *) { return try MLKEM768.PrivateKey(seedRepresentation: seed, publicKey: nil).publicKey.rawRepresentation }
+        return try MLDSAJavaScript.shared.kemPublicKey(seed: seed)
+    }
+
     static func openRaHalf(_ sealed: [String: Any], oneTimeSeed: Data, tenant: String, person: String) throws -> String {
         guard let ct = Data(base64Encoded: str(sealed, "kem_ct")), ct.count == WireKeys.kemCiphertextBytes, let iv = Data(base64Encoded: str(sealed, "iv")), iv.count == 12,
               let box = Data(base64Encoded: str(sealed, "ct")), box.count == 48 else { throw Refusal(message: "unexpected RA response") }
@@ -400,7 +406,7 @@ public final class NotesClient: @unchecked Sendable {
         var seed = Data(count: 64)
         let status = seed.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 64, $0.baseAddress!) }
         guard status == errSecSuccess else { throw Notes.Refusal(message: "no randomness") }
-        let kemPub = Notes.hex(try DeviceLink.kemPublicKey(seed: seed))
+        let kemPub = Notes.hex(try Notes.oneTimeKemPublicKey(seed: seed))
         var body = proof; body["ledger"] = ledger; body["tenant"] = tenant; body["kem_pub"] = kemPub
         let (code, out) = try await enclave("/notes/wire", body)
         guard (200..<300).contains(code) else { throw Notes.Refusal(message: out["error"] as? String ?? "Enclave HTTP \(code)") }

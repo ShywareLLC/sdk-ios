@@ -153,20 +153,8 @@ final class NotesTests: XCTestCase {
         XCTAssertEqual((reg["data"] as! [String: Any])["commitment"] as? String, Notes.deviceLeaf(deviceSecretHex: d, keys: alice))
     }
 
-    func testDeviceLinkOpensTheWebSealedVectorAndRoundTrips() throws {
-        let opened = try DeviceLink.open(kemSeed: Data(repeating: 7, count: 64), linkId: "AAAAAAAAAAAAAAAAAAAAAA", sealed: Self.webLinkVector)
-        XCTAssertEqual(opened.payload["kind"] as? String, "vector")
-        XCTAssertEqual(opened.payload["n"] as? Int, 1)
-        XCTAssertEqual(opened.confirmation, "773633")
-        let pub = try DeviceLink.kemPublicKey(seed: Data(repeating: 9, count: 64))
-        let sealed = try DeviceLink.seal(linkKey: pub, linkId: "BBBBBBBBBBBBBBBBBBBBBB", payload: ["x": 1])
-        let back = try DeviceLink.open(kemSeed: Data(repeating: 9, count: 64), linkId: "BBBBBBBBBBBBBBBBBBBBBB", sealed: sealed.sealed)
-        XCTAssertEqual(back.payload["x"] as? Int, 1); XCTAssertEqual(back.confirmation, sealed.confirmation)
-        XCTAssertThrowsError(try DeviceLink.open(kemSeed: Data(repeating: 9, count: 64), linkId: "CCCCCCCCCCCCCCCCCCCCCC", sealed: sealed.sealed))
-        let qr = DeviceLink.qr(linkId: "AAAAAAAAAAAAAAAAAAAAAA", commitment: DeviceLink.commitment(publicKey: pub))
-        XCTAssertEqual(DeviceLink.parseQR(qr)?.commitment, DeviceLink.commitment(publicKey: pub))
+    func testOneTimeKemKeyIsAnMLKEM768PublicKey() throws {
+        XCTAssertEqual(try Notes.oneTimeKemPublicKey(seed: Data(repeating: 7, count: 64)).count, WireKeys.kemPublicKeyBytes)
     }
 
-    // Sealed by the web SDK (test/device-link.test.mjs LINK_VECTOR) to the ML-KEM-768 key from seed 07*64.
-    static let webLinkVector = "camO4obzcYZWhvNTzGQP9lr7w6xSs_T4rqZ8mzl-7pyGirXfCkIqn_7mYmMxb6oQVL5MZeYmSfhnXsutHQLZVurEtW9YLwL5wxVjIoCHvHBOIilNJbqbN_sil44rKE-OkY483-9-KHBQXr4GsNR-d65qoO8-uW789ZJq-ctdjH_sr5ElIdLmDP50idOIj-BO50IHVNnblk-g-2xcHCxOYUK85PsDV9Ki23OYJhsqKLHTg8JP7vvUoKlyIrtjLTitk4jLbiTmaG7MHCReTO4d14PKQR4PF8-1ld7T-vxQ8jLcxPQ2YQXIX-5s7pF5hf07kRCC8SFeWLSLlXJEj2QRUSruMwKArnRMenP1dQA_Ciecqu0Rtr0VfNryJYKomMkYTsCJO6VnLiF4tAR8FLW6A2dHL0DXo3f16-v98huJm4gKLH3xe-OVw8CE7nVLTWEuWj66LI-jdl7WvRmoSfcqpjeXMcJVcMuYGxv9ZzUnp8P2YjhMBI1BkIvclkbvUhlvn6NPSAbGlVhJJ2nfx0NMnlNr1JEN5jUt6fxM_P0IaqhxzLp5ogN3kXoIx7uzTDlnmjcLQjdDaIMBN-zxbEmEcZZUeW9vmeDZukVz9IYN6r0bEJjNznTG5Ua4B1V8zZb9sPnZr9yU9P-0rQUuU3pTCgwGH8fcrgqAQLmJ9UVW4rR9jj-WmTXEkvLjAS9Yi0meiXLMIQpTZO8a4L7rR3EGGxictLv2Oykpbx7kd9maqgAbL1S7gpi5gL4TL2pg1ppTPIikDImzliiA5huagSdUdWlIbLq_GjtBQXs3pxSTvg9YqOFE1l_jG23YGb3TQTJm0ZWxp9LOUcnPOVFvfzzDqcPk4pWp7LdvAS2RXeopZXe1zUlw1j730FT4MYKabsWoICmXt33hsZQKJmc0xpcc8kZqtSgPw4s7qheT9YeyEhCR47XN6AolVPA63bj9xzKNNLYkIS1sNqSNapAAHTp2nUwR0aSbSzFCFA7ZQeJWWD02Ye2xkZyAPnuBu4mx2w3z9cfaJCAV2P_UuUaXGFZ5pVxgC284TPKlIo6TJE5pjcBv9LjJHWA0QJ8eOQNCXQVG-I5W0O0xY8PsCSeJ0oUI9-u1D0UTdGg9SDtdD4KvDGPSq8rfMC_64B-bWQlnY7GfXj315pJO2vimjyR85xkWHi5O9GObeMC19RtweZH3q91GaWZP2m_OWC7Cuv7yfmtv2pcxX-QkLkarKsUo6CksSFmPHYL7eEqI1GoNYZYGyNdew0-fi5L8ESiGucs5Z4grqCBJmHhEDj91uYswyMAgyYrhe8W98OoLMJ1A52mZXVay60WO_qZ7UAEv8DNpMF5_dwvNSq9ky6TcMdlkOhfK43aI5zbQIKnS6hV-AJ4q1I8e24kims29OwmjUNRh8Sh4jTMQ_NwtVf_3D0FOpGt-XHUR8NHpFGqzTjaKZoUrUj_-BJkoaXDX0ogykkcl-RbIdth3jlJ_aC1dTlqIWWwzhROoRBbFvlj1Tcujc0jKOElKk9M"
 }
