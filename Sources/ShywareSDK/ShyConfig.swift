@@ -91,10 +91,11 @@ public struct ShyConfig: Codable, Sendable {
         api             = try c.decode(APIConfig.self, forKey: .api)
         identity        = try c.decode(IdentityConfig.self, forKey: .identity)
         signing         = try c.decode(SigningConfig.self, forKey: .signing)
-        anonLayer       = try c.decode(AnonLayerConfig.self, forKey: .anonLayer)
+        // Optional in the shyconfig schema, as are signing.required and deployment.
+        anonLayer       = try c.decodeIfPresent(AnonLayerConfig.self, forKey: .anonLayer) ?? AnonLayerConfig(blackBoxRequired: false)
         // Optional in the shyconfig schema; defaults as ReceiptsConfig().
         receipts        = try c.decodeIfPresent(ReceiptsConfig.self, forKey: .receipts) ?? ReceiptsConfig()
-        deployment      = try c.decode(DeploymentConfig.self, forKey: .deployment)
+        deployment      = try c.decodeIfPresent(DeploymentConfig.self, forKey: .deployment) ?? DeploymentConfig()
         wire            = try? c.decodeIfPresent(WireConfig.self,        forKey: .wire)
         custody         = try? c.decodeIfPresent(CustodyConfig.self,     forKey: .custody)
         // Prefer `contracts`, fall back to legacy `financing` key.
@@ -247,6 +248,13 @@ public struct SigningConfig: Codable, Sendable {
         self.required = required; self.backend = backend
         self.validatorKeyId = validatorKeyId; self.tallyKeyId = tallyKeyId
     }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        required = try c.decodeIfPresent(Bool.self, forKey: .required) ?? false
+        backend = try c.decode(String.self, forKey: .backend)
+        validatorKeyId = try c.decodeIfPresent(String.self, forKey: .validatorKeyId)
+        tallyKeyId = try c.decodeIfPresent(String.self, forKey: .tallyKeyId)
+    }
 }
 
 public struct AnonLayerConfig: Codable, Sendable {
@@ -258,6 +266,11 @@ public struct AnonLayerConfig: Codable, Sendable {
     }
     public init(blackBoxRequired: Bool, requiredFlows: [String] = []) {
         self.blackBoxRequired = blackBoxRequired; self.requiredFlows = requiredFlows
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        blackBoxRequired = try c.decodeIfPresent(Bool.self, forKey: .blackBoxRequired) ?? false
+        requiredFlows = try c.decodeIfPresent([String].self, forKey: .requiredFlows) ?? []
     }
 }
 
@@ -337,8 +350,9 @@ public struct DeploymentConfig: Codable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         submissionDispatch = try c.decodeIfPresent(String.self, forKey: .submissionDispatch)
         coverTrafficRate = try c.decodeIfPresent(Double.self, forKey: .coverTrafficRate)
-        defaultPosture = try c.decode(String.self, forKey: .defaultPosture)
-        runtimeFallbacks = try c.decode(RuntimeFallbacks.self, forKey: .runtimeFallbacks)
+        defaultPosture = try c.decodeIfPresent(String.self, forKey: .defaultPosture) ?? "recoverable"
+        // Optional in the schema; absent = no write-only fallbacks.
+        runtimeFallbacks = try c.decodeIfPresent(RuntimeFallbacks.self, forKey: .runtimeFallbacks) ?? .none()
         postureEndpoint = try? c.decodeIfPresent(String.self, forKey: .postureEndpoint)
         allowUserPostureOverride = (try? c.decodeIfPresent(Bool.self, forKey: .allowUserPostureOverride)) ?? false
         ledgerTenancy = try? c.decodeIfPresent(String.self, forKey: .ledgerTenancy)

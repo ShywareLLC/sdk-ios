@@ -26,4 +26,24 @@ final class ShyConfigSchemaOptionalTests: XCTestCase {
         try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path))
         XCTAssertNoThrow(try JSONDecoder().decode(ShyConfig.self, from: Data(contentsOf: url)))
     }
+
+    /// Every consumer's shyconfig decodes (runtime_fallbacks is optional; absent = none).
+    func testEveryConsumerManifestDecodes() throws {
+        let root = URL(fileURLWithPath: "/Users/nick/Desktop/Populist/Consumers")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
+        let dirs = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        var decoded = 0
+        for dir in dirs {
+            let url = dir.appendingPathComponent("shyconfig.json")
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            do {
+                let c = try JSONDecoder().decode(ShyConfig.self, from: Data(contentsOf: url))
+                if !(try String(contentsOf: url, encoding: .utf8)).contains("runtime_fallbacks") {
+                    XCTAssertFalse(c.deployment.runtimeFallbacks.writeOnlyOnHostileNetwork, dir.lastPathComponent)
+                }
+                decoded += 1
+            } catch { XCTFail("\(dir.lastPathComponent): \(error)") }
+        }
+        XCTAssertGreaterThan(decoded, 0)
+    }
 }
