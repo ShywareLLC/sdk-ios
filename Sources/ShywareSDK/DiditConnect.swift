@@ -70,4 +70,11 @@ public final class DiditConnect: @unchecked Sendable {
         UserDefaults.standard.removeObject(forKey: pendingKey)
         EnrollmentSecretStore.clear(for: account)
     }
+
+    /// Drops an open session and its secret, and this object's copy of the device
+    /// credential (a wipe erases the stored credential with the SDK's stores).
+    public func forget() {
+        clearPending()
+        device = nil
+    }
 }
