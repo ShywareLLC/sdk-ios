@@ -123,11 +123,14 @@ public actor Messenger {
     private let headers: @Sendable () async throws -> [String: String]
     private let session: URLSession
     private var keys: [String: Data] = [:]
+    /// Messages go out through the one submitter: a dispatch of kind "chat" (the ledger routes take no account headers).
+    public let submitter: TwoListSubmitter
 
     public init(tenant: String, ledger: String, gateBase: String, apiBase: String,
                 idToken: @escaping @Sendable () async throws -> String,
                 headers: @escaping @Sendable () async throws -> [String: String],
-                session: URLSession = .shared) {
+                session: URLSession = .shared,
+                writeOnly: @escaping @Sendable () async -> Bool = { false }) {
         self.tenant = tenant
         self.ledger = ledger
         self.gate = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
@@ -135,6 +138,14 @@ public actor Messenger {
         self.idToken = idToken
         self.headers = headers
         self.session = session
+        let root = self.root
+        // "chat" is a valid core, so this cannot throw.
+        self.submitter = try! TwoListSubmitter(ledgerBase: root + "/ledger", core: "chat", session: session, writeOnly: writeOnly)
+    }
+
+    private func submitEntry(_ envelope: [String: Any]) async throws {
+        do { _ = try await submitter.submit(envelope) }
+        catch let e as TwoListRefusal { throw MessengerError(status: e.status, code: e.code, message: e.message) }
     }
 
     private func checkId(_ id: String) throws -> String {
@@ -253,7 +264,7 @@ public actor Messenger {
         let payloadJSON = String(decoding: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), as: UTF8.self)
         let env = try MessengerCrypto.envelope(op: "submit", tenant: tenant, conversationId: conversationId, key: device, enrollment: enrollment,
                                                beacon: b, payloadJSON: payloadJSON, nonceHex: nonce)
-        _ = try await call("POST", "\(root)/ledger/submit", env.envelope, auth: false)
+        try await submitEntry(env.envelope)
         let kept = keep ? KeptMessage(submissionId: env.submissionId, seedHex: MessengerCrypto.hex(device.rawRepresentation),
                                       identityHash: enrollment.identityHash, signatureHex: enrollment.signatureHex) : nil
         return Sent(submissionId: env.submissionId, at: at, kept: kept)
@@ -266,7 +277,7 @@ public actor Messenger {
                                                key: try VoterKey(rawRepresentation: seed),
                                                enrollment: ScopeAttestation(identityHash: kept.identityHash, signatureHex: kept.signatureHex, signedScope: nil),
                                                beacon: try await beacon(), oldSubmissionId: kept.submissionId)
-        _ = try await call("POST", "\(root)/ledger/submit", env.envelope, auth: false)
+        try await submitEntry(env.envelope)
     }
 
     /// The conversation's published messages, opened, by the sender's clock.

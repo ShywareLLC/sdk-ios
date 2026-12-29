@@ -375,10 +375,15 @@ public final class NotesClient: @unchecked Sendable {
     private let prefix: String
     private let session: URLSession
     private let headers: @Sendable () async -> [String: String]
+    /// Payments go out through the one submitter: a dispatch of kind "notes".
+    public let submitter: TwoListSubmitter
 
-    public init(apiBase: String, prefix: String = "/api/notes", session: URLSession = .shared, headers: @escaping @Sendable () async -> [String: String] = { [:] }) {
+    public init(apiBase: String, prefix: String = "/api/notes", session: URLSession = .shared, headers: @escaping @Sendable () async -> [String: String] = { [:] },
+                writeOnly: @escaping @Sendable () async -> Bool = { false }) {
         self.base = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
         self.prefix = prefix; self.session = session; self.headers = headers
+        // "notes" is a valid core, so this cannot throw.
+        self.submitter = try! TwoListSubmitter(ledgerBase: self.base + prefix, core: "notes", session: session, headers: { await headers() }, writeOnly: writeOnly)
     }
 
     /// How a call reaches the enclave: (path, JSON body) -> (status, JSON). /notes/wire is served
@@ -470,7 +475,10 @@ public final class NotesClient: @unchecked Sendable {
     /// The tenant's member registry leaves.
     public func registry() async throws -> [String] { (try await call("/registry") as? [String: Any])?["leaves"] as? [String] ?? [] }
     public func issuances(assetId: String) async throws -> [[String: Any]] { try await call("/issuances/\(id(assetId))") as? [[String: Any]] ?? [] }
-    public func submit(_ envelope: [String: Any]) async throws -> [String: Any] { try await call("/submit", body: envelope) as? [String: Any] ?? [:] }
+    public func submit(_ envelope: [String: Any]) async throws -> [String: Any] {
+        do { return try await submitter.submit(envelope) }
+        catch let e as TwoListRefusal { throw Notes.Refusal(message: e.message) }
+    }
     /// The person's unspent notes of an asset, with the tree they were found in (pass it to Notes.buildPay).
     public func mine(assetId: String, keys: WireKeys) async throws -> (notes: [Notes.Owned], tree: [String]) {
         let tree = try await tree(assetId: assetId)

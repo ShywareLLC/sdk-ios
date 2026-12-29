@@ -166,14 +166,20 @@ public struct OrgClient: Sendable {
     private let ledgerPrefix: String
     private let session: URLSession
     private let headers: @Sendable () async throws -> [String: String]
+    /// Ballots go out through the one submitter: a dispatch of kind "voting".
+    public let submitter: TwoListSubmitter
 
     /// - Parameters:
     ///   - apiBase: e.g. https://quorum.bigglom.com
     ///   - headers: the sign-in header, fetched per request
+    ///   - writeOnly: true sends the write-only posture header with each ballot
     public init(apiBase: String, prefix: String = "/api/orgs", ledgerPrefix: String = "/api/ledger/voting", session: URLSession = .shared,
-                headers: @escaping @Sendable () async throws -> [String: String] = { [:] }) {
+                headers: @escaping @Sendable () async throws -> [String: String] = { [:] },
+                writeOnly: @escaping @Sendable () async -> Bool = { false }) {
         self.base = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
         self.prefix = prefix; self.ledgerPrefix = ledgerPrefix; self.session = session; self.headers = headers
+        // "voting" is a valid core, so this cannot throw.
+        self.submitter = try! TwoListSubmitter(ledgerBase: self.base + ledgerPrefix, core: "voting", session: session, headers: headers, writeOnly: writeOnly)
     }
 
     private func call(_ method: String, _ path: String, _ body: [String: Any]? = nil) async throws -> Any {
@@ -247,7 +253,10 @@ public struct OrgClient: Sendable {
         let h: Int64 = (o["height"] as? NSNumber)?.int64Value ?? Int64(o["height"] as? String ?? "") ?? 0
         return TenantBallot.Beacon(hash: o["hash"] as? String ?? "", height: h)
     }
-    public func submitBallot(_ envelope: [String: Any]) async throws -> [String: Any] { try await obj("POST", "\(ledgerPrefix)/submit", envelope) }
+    public func submitBallot(_ envelope: [String: Any]) async throws -> [String: Any] {
+        do { return try await submitter.submit(envelope) }
+        catch let e as TwoListRefusal { throw EnrollmentRefusal(status: e.status, code: e.code, message: e.message) }
+    }
     public func recoveryTarget(_ body: [String: Any]) async throws -> [String: Any] { try await obj("POST", "\(ledgerPrefix)/recovery/target", body) }
     public func cosignRecovery(_ approval: [String: Any]) async throws -> [String: Any] { try await obj("POST", "\(ledgerPrefix)/recovery/cosign", approval) }
 
