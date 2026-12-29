@@ -43,19 +43,18 @@ public final class NotesWallet: @unchecked Sendable {
     private let gate: TenantEnrollmentClient
     private let deviceStore: KeychainNoteDeviceStore
     private let enclave: NotesClient.Enclave
-    private let pendingKey: String
+    /// Didit once on this phone (shared with BallotWallet).
+    public let didit: DiditConnect
 
     /// The person's wire keys, in memory only (connect derives them again).
     public private(set) var keys: WireKeys?
     public private(set) var receiveAddress: [String: Any]?
-    public private(set) var device: DiditDevice?
+    public var device: DiditDevice? { didit.device }
     /// This phone's leaf was published once and is gone from the registry: it can't send until resumed.
     public private(set) var isSuspended = false
 
     public var isConnected: Bool { keys != nil && receiveAddress != nil }
-    public var pendingVerificationURL: URL? {
-        (UserDefaults.standard.dictionary(forKey: pendingKey)?["url"] as? String).flatMap(URL.init(string:))
-    }
+    public var pendingVerificationURL: URL? { didit.pendingVerificationURL }
     /// The receive address's id; the full address (receiveAddressJSON) is what payers paste.
     public var addressId: String? { receiveAddress.map(Notes.addressId) }
     public var receiveAddressJSON: String? {
@@ -75,52 +74,24 @@ public final class NotesWallet: @unchecked Sendable {
         self.prefix = prefix
         self.authHeaders = authHeaders
         self.idToken = idToken
-        self.pendingKey = "\(tenant).didit.pending"
         self.gate = TenantEnrollmentClient(gateBase: gateBase)
         self.deviceStore = KeychainNoteDeviceStore(appId: tenant)
         self.notes = NotesClient(apiBase: self.apiBase, prefix: prefix, headers: { (try? await authHeaders()) ?? [:] })
         guard let keyConfig = ObliviousHTTP.preferredConfig(ohttpKeyConfigsHex.compactMap { Data(hexString: $0) })
         else { throw Failure(message: "shyconfig has no Oblivious HTTP key for the enclave") }
         self.enclave = NotesClient.sealedEnclave(gateBase: gateBase, keyConfig: keyConfig)
-        self.device = DiditDeviceStore.load(appId: tenant, account: account)
+        self.didit = DiditConnect(tenant: tenant, apiBase: self.apiBase, gateBase: gateBase, authHeaders: authHeaders, idToken: idToken, account: account)
     }
 
     // MARK: - Didit (once per phone)
 
     /// Opens a Didit session bound to a secret only this phone holds; returns the URL to visit.
-    public func startVerification() async throws -> URL {
-        let commitment = try EnrollmentSecretStore.commitment(for: account)
-        let session = try await DiditSessionClient(serverBase: apiBase, headers: authHeaders).start(deviceCommitment: commitment)
-        UserDefaults.standard.set(["sessionId": session.sessionId, "userId": session.userId, "url": session.url.absoluteString], forKey: pendingKey)
-        return session.url
-    }
+    public func startVerification() async throws -> URL { try await didit.startVerification() }
 
     /// After Didit approves, trades the session (once) for this phone's device credential.
     /// - Returns: false while Didit hasn't approved yet.
     @discardableResult
-    public func finishVerification() async throws -> Bool {
-        guard let pending = UserDefaults.standard.dictionary(forKey: pendingKey) as? [String: String],
-              let sessionId = pending["sessionId"], let userId = pending["userId"],
-              let secret = EnrollmentSecretStore.secretHex(for: account)
-        else { throw Failure(message: "Start a verification first.") }
-        do {
-            let enrolled = try await gate.enrollDeviceSecret(sessionId: sessionId, userId: userId, enrollmentSecretHex: secret, idToken: try await idToken())
-            try DiditDeviceStore.save(enrolled, appId: tenant, account: account)
-            device = enrolled
-            clearPending()
-            return true
-        } catch let refusal as EnrollmentRefusal where refusal.status == 403 && refusal.code == nil {
-            return false
-        } catch let refusal as EnrollmentRefusal where ["declined", "session_used", "commitment_mismatch"].contains(refusal.code ?? "") {
-            clearPending()
-            throw refusal
-        }
-    }
-
-    private func clearPending() {
-        UserDefaults.standard.removeObject(forKey: pendingKey)
-        EnrollmentSecretStore.clear(for: account)
-    }
+    public func finishVerification() async throws -> Bool { try await didit.finishVerification() }
 
     // MARK: - Account
 
