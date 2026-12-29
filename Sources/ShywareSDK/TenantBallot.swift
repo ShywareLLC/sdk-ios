@@ -156,6 +156,53 @@ public enum TenantBallot {
         _ = try await org.submitBallot(envelope)
         return Ballot(envelope: envelope, submissionId: draft.submissionId, sealed: draft.sealed)
     }
+
+    public enum Outcome: Sendable { case cast, changed, recovered }
+
+    /// The poll's live ballots (a change leaves the old one superseded).
+    public static func live(_ records: [String: Any]) -> [[String: Any]] {
+        (records["votes"] as? [[String: Any]] ?? []).filter { !($0["superseded"] as? Bool ?? false) }
+    }
+
+    /// This key's live ballot in the poll's records, or nil.
+    public static func own(_ records: [String: Any], pollId: String, key: VoterKey) -> [String: Any]? {
+        let owner = VotingClient.ballotOwnerCommitment(publicKeyHex: pubHex(key), pollId: pollId)
+        return live(records).first { $0["voter_pub_key_hash"] as? String == owner }
+    }
+
+    /// The one vote step for every tenant poll: changes the ballot this key owns,
+    /// recovers the person's ballot when another key cast it (an erased or
+    /// write-only phone: the enclave approves, the reconciling authority
+    /// co-signs), or casts a first ballot. records are the poll's public records.
+    public static func vote(org: OrgClient, enclave: TenantEnrollmentClient, ledger: String, tenant: String, device: DiditDevice,
+                            pollId: String, key: VoterKey, enrollment: ScopeAttestation, records: [String: Any], choices: [String],
+                            sealed: Bool = false) async throws -> (ballot: Ballot, outcome: Outcome) {
+        let voters = records["voters"] as? [[String: Any]] ?? []
+        if let old = own(records, pollId: pollId, key: key)?["ballot_id"] as? String, !old.isEmpty {
+            let b = try change(pollId: pollId, key: key, enrollment: enrollment, beacon: try await org.beacon(), choices: choices, oldSubmissionId: old, sealed: sealed)
+            _ = try await org.submitBallot(b.envelope)
+            return (b, .changed)
+        }
+        if voters.contains(where: { $0["identity_hash"] as? String == enrollment.identityHash }) {
+            let b = try await recoverAndChange(org: org, enclave: enclave, ledger: ledger, tenant: tenant, device: device,
+                                               pollId: pollId, key: key, enrollment: enrollment, choices: choices, sealed: sealed)
+            return (b, .recovered)
+        }
+        let b = try cast(pollId: pollId, key: key, enrollment: enrollment, beacon: try await org.beacon(), choices: choices, sealed: sealed)
+        _ = try await org.submitBallot(b.envelope)
+        return (b, .cast)
+    }
+
+    /// Waits (up to `timeout` seconds) until ballotId is live in records(); false if it never appears.
+    public static func released(_ ballotId: String, timeout: TimeInterval = 120, interval: TimeInterval = 4,
+                                records: () async throws -> [String: Any]) async throws -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while true {
+            if live(try await records()).contains(where: { $0["ballot_id"] as? String == ballotId }) { return true }
+            if Date().addingTimeInterval(interval) > end { return false }
+            try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+        }
+    }
 }
 
 /// The tenant server's org, proposal and ballot routes (web SDK orgRoles,
@@ -259,6 +306,15 @@ public struct OrgClient: Sendable {
     }
     public func recoveryTarget(_ body: [String: Any]) async throws -> [String: Any] { try await obj("POST", "\(ledgerPrefix)/recovery/target", body) }
     public func cosignRecovery(_ approval: [String: Any]) async throws -> [String: Any] { try await obj("POST", "\(ledgerPrefix)/recovery/cosign", approval) }
+
+    /// A poll's public records from the ledger routes (twoListRoutes core "voting"); none yet is empty.
+    public func pollRecords(_ pollId: String) async throws -> [String: Any] {
+        let out: [String: Any]
+        do { out = try await obj("GET", "\(ledgerPrefix)/records/\(id(pollId))") }
+        catch let e as EnrollmentRefusal where e.status == 404 { return ["votes": [Any](), "voters": [Any]()] }
+        if let text = out["records"] as? String, let inner = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] { return inner }
+        return out
+    }
 
     /// This key's ballot in the poll's public records, or nil.
     public func ownBallot(_ orgId: String, pollId: String, voterPubHex: String) async throws -> [String: Any]? {

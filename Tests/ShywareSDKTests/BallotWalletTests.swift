@@ -2,12 +2,12 @@ import XCTest
 @testable import ShywareSDK
 
 final class BallotWalletTests: XCTestCase {
-    /// The ledger names a ballot's key the way the core and the Android SDK do.
+    /// The ledger names a ballot's key the way the core and the Android SDK do (one rule, VotingClient).
     func testOwnerHashMatchesTheCoreRule() {
         // sha256("partition-migration-auth:ab:poll-1"), as Android's ballotOwnerCommitment computes it.
-        XCTAssertEqual(BallotWallet.ownerHash(publicKeyHex: "ab", pollId: "poll-1"), "f588e74e09ea90d01b746f9eb41a69e9d082b192850137fcb00e29702047fbe9")
-        XCTAssertEqual(BallotWallet.ownerHash(publicKeyHex: "ab", pollId: "poll-1").count, 64)
-        XCTAssertNotEqual(BallotWallet.ownerHash(publicKeyHex: "ab", pollId: "poll-1"), BallotWallet.ownerHash(publicKeyHex: "ab", pollId: "poll-2"))
+        XCTAssertEqual(VotingClient.ballotOwnerCommitment(publicKeyHex: "ab", pollId: "poll-1"), "f588e74e09ea90d01b746f9eb41a69e9d082b192850137fcb00e29702047fbe9")
+        XCTAssertEqual(VotingClient.ballotOwnerCommitment(publicKeyHex: "ab", pollId: "poll-1").count, 64)
+        XCTAssertNotEqual(VotingClient.ballotOwnerCommitment(publicKeyHex: "ab", pollId: "poll-1"), VotingClient.ballotOwnerCommitment(publicKeyHex: "ab", pollId: "poll-2"))
     }
 
     func testANewWalletIsNotVerifiedAndKeysAreStablePerPoll() throws {
