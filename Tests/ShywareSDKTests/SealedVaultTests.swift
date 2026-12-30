@@ -24,12 +24,28 @@ final class SealedVaultTests: XCTestCase {
     }
 
     func testSealMessageMatchesTheServer() throws {
-        XCTAssertEqual(hex(try SealedVault.sealMessage(domain: "browser", tenant: "shybrowser-demo", bucket: "vault-1", timestamp: 1798636000,
-                                                       vault: try vault(), replaces: String(repeating: "ab", count: 32))),
-                       "1985b22a53027380165c10a1b9630bd499a2249a3f86a7c5deab4480c9a8fb96")
-        XCTAssertEqual(hex(try SealedVault.sealMessage(domain: "browser", tenant: "shybrowser-demo", bucket: "vault-1", timestamp: 1798636000,
-                                                       vault: try vault(), replaces: nil)),
-                       "697eca714db102b5b0fd2032bb9733a4e23d0d7d1ff6988c1bc7a8f17414fc27")
+        XCTAssertEqual(hex(SealedVault.sealMessage(domain: "browser", tenant: "shybrowser-demo", bucket: "vault-1", timestamp: 1798636000,
+                                                   commitment: String(repeating: "cd", count: 32), replaces: String(repeating: "ab", count: 32))),
+                       "3e640833de1d8e6a38c4d3f9a58ab7d3d7cc027df50b4ba98f2ead1a610b5cc2")
+        XCTAssertEqual(hex(SealedVault.sealMessage(domain: "browser", tenant: "shybrowser-demo", bucket: "vault-1", timestamp: 1798636000,
+                                                   commitment: String(repeating: "cd", count: 32), replaces: nil)),
+                       "0e5614f4b0c4a0fa7ea1a24f77ab8784bf346a83d7bdc7a44de684137cd71d71")
+    }
+
+    func testSplitSealKeyOpensWhatTheWebSealed() throws {
+        let key = try SplitKey.key(label: SplitKey.storeSealLabel, SplitKey.Halves(enclaveHalfHex: String(repeating: "07", count: 32), raHalfHex: String(repeating: "09", count: 32)))
+        XCTAssertEqual(hex(key), "aec6399a8e2549a48d5b803ba70d1a49dfe9142d2c88497ab6c39abc2a563bee")
+        XCTAssertEqual(SplitKey.storeSealScope(tenant: "shybrowser-demo", bucket: "vault-1"), "shybrowser-demo/store/vault-1/seal")
+        let web = "ElxqaYDr/6q5XEqpYZhjR4Ln0Pu9dsOztbgWBsS4sAG8w7CuQ7ojcZItatX0D16fVLddJw8stA=="
+        XCTAssertEqual(SealedVault.commitment(ofSealed: web), "be9d56389a0567fe5b32b6621281bd02bf6dd8340073055151904a27c6d46c06")
+        let opened = try SealedVault.openVault(key: key, scope: "shybrowser-demo/store/vault-1", sealed: web)
+        XCTAssertEqual(opened["name"] as? String, "Zoë")
+        XCTAssertEqual((opened["n"] as? [Any])?.last as? String, "x")
+        XCTAssertThrowsError(try SealedVault.openVault(key: Data(count: 32), scope: "shybrowser-demo/store/vault-1", sealed: web))
+        XCTAssertThrowsError(try SealedVault.openVault(key: key, scope: "shybrowser-demo/store/other", sealed: web))
+        let again = try SealedVault.sealVault(key: key, scope: "shybrowser-demo/store/vault-1", vault: try vault())
+        XCTAssertEqual(try SealedProgram.canonicalValue(try SealedVault.openVault(key: key, scope: "shybrowser-demo/store/vault-1", sealed: again)),
+                       try SealedProgram.canonicalValue(try vault()))
     }
 
     func testOwnerHashAndKeyMessage() {

@@ -386,7 +386,7 @@ public final class NotesClient: @unchecked Sendable {
         self.submitter = try! TwoListSubmitter(ledgerBase: self.base + prefix, core: "notes", session: session, headers: { await headers() }, writeOnly: writeOnly)
     }
 
-    /// How a call reaches the enclave: (path, JSON body) -> (status, JSON). /notes/wire is served
+    /// How a call reaches the enclave: (path, JSON body) -> (status, JSON). /split-key is served
     /// only over Oblivious HTTP: use `sealedEnclave`.
     public typealias Enclave = @Sendable (String, [String: Any]) async throws -> (Int, [String: Any])
 
@@ -408,18 +408,10 @@ public final class NotesClient: @unchecked Sendable {
     /// The person's wire keys from the two halves. proof: the tenant's identity source for
     /// "<tenant>/notes/wire" (["id_token": ...] on sign-in tenants, a Didit device proof on Didit tenants).
     public func fetchWireKey(enclave: Enclave, ledger: String, tenant: String, proof: [String: Any]) async throws -> WireKeys {
-        var seed = Data(count: 64)
-        let status = seed.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 64, $0.baseAddress!) }
-        guard status == errSecSuccess else { throw Notes.Refusal(message: "no randomness") }
-        let kemPub = Notes.hex(try Notes.oneTimeKemPublicKey(seed: seed))
-        var body = proof; body["ledger"] = ledger; body["tenant"] = tenant; body["kem_pub"] = kemPub
-        let (code, out) = try await enclave("/notes/wire", body)
-        guard (200..<300).contains(code) else { throw Notes.Refusal(message: out["error"] as? String ?? "Enclave HTTP \(code)") }
-        guard let half = out["half"] as? String, let ticket = out["ticket"] as? [String: Any], ticket["tenant"] as? String == tenant,
-              ticket["kem_pub"] as? String == kemPub, let person = ticket["person"] as? String, Data(hexString: person)?.count == 32
-        else { throw Notes.Refusal(message: "unexpected wire key response") }
-        let sealed = try await call("/wire-half", body: ["ticket": ticket], authorized: false) as? [String: Any] ?? [:]
-        return try WireKeys(wireKey: try Notes.wireKey(enclaveHalfHex: half, raHalfHex: try Notes.openRaHalf(sealed, oneTimeSeed: seed, tenant: tenant, person: person)))
+        let halves = try await SplitKey.fetchHalves(enclave: enclave, ledger: ledger, tenant: tenant, scope: "\(tenant)/notes/wire", proof: proof) { ticket in
+            try await self.call("/wire-half", body: ["ticket": ticket], authorized: false) as? [String: Any] ?? [:]
+        }
+        return try WireKeys(wireKey: try Notes.wireKey(enclaveHalfHex: halves.enclaveHalfHex, raHalfHex: halves.raHalfHex))
     }
 
     /// The person's receive address; `enrollment` is for Notes.receiveScope(tenant) and keys.addressPubHex.

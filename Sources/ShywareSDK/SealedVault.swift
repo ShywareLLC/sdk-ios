@@ -6,8 +6,10 @@
 // sign-in (POST /enroll/oidc). A key that holds no entry yet takes the account's entry over through
 // the shared recovery (the RA names it by id only, the enclave approves from the ID token, the RA
 // co-signs), keeping the commitment it names, and then opens the vault. Every save seals the vault
-// on the server and replaces the entry with the new commitment. The ledger sees a commitment, never
-// the vault, the account or the key's owner.
+// on the phone under the store's default sealer, a key split between the enclave and the server's
+// RA (SplitKey, scope "<tenant>/store/<bucket>/seal"; fetched after sign-in, kept in memory), so
+// neither alone reads a vault; the server keeps the ciphertext and the entry names its commitment.
+// The ledger sees a commitment, never the vault, the account or the key's owner.
 //
 //   let vault = SealedVault(tenant: "shybrowser-demo", bucket: "vault-1", domain: "browser",
 //                           apiBase: "https://search.theoretical.click", idToken: { try await auth.idToken() })
@@ -35,6 +37,8 @@ public actor SealedVault {
     private let ledger: String
     private let idToken: @Sendable () async throws -> String?
     private let enclave: TenantEnrollmentClient
+    private let sealedEnclave: NotesClient.Enclave
+    private var sealKey: Data?
     private let submitter: TwoListSubmitter
     private let session: URLSession
     private let publishTries: Int
@@ -47,12 +51,25 @@ public actor SealedVault {
     public init(tenant: String, bucket: String, domain: String, apiBase: String,
                 idToken: @escaping @Sendable () async throws -> String?,
                 items: String = "vault", gateBase: String = "https://attest.thumbprint.us:8443", ledger: String = "community",
-                session: URLSession = .shared, publishTries: Int = 20, waitSeconds: Double = 1.5) throws {
+                session: URLSession = .shared, publishTries: Int = 20, waitSeconds: Double = 1.5,
+                ohttpKeyConfigsHex: [String]? = nil) throws {
         self.tenant = tenant; self.bucket = bucket; self.domain = domain; self.items = items; self.ledger = ledger
         self.scope = "\(tenant)/store/\(bucket)"
         self.root = (apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase) + "/api"
         self.idToken = idToken
-        self.enclave = TenantEnrollmentClient(gateBase: gateBase, session: session)
+        self.enclave = TenantEnrollmentClient(gateBase: gateBase, session: session, ohttpKeyConfigsHex: ohttpKeyConfigsHex)
+        // Sealed to the pins (the shared enclave's by default); a host with no pins as it is (tests).
+        let gate = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
+        let config = EnclaveTransport.config(gateBase: gateBase, configsHex: ohttpKeyConfigsHex)
+        self.sealedEnclave = { path, body in
+            guard let url = URL(string: gate + path) else { throw EnclaveAttestationError.invalidURL }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, response) = try await EnclaveTransport.send(req, gateBase: gate, config: config, session: session)
+            return ((response as? HTTPURLResponse)?.statusCode ?? 0, (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])
+        }
         self.submitter = try TwoListSubmitter(ledgerBase: root + "/ledger", core: "store", session: session)
         self.session = session
         self.publishTries = publishTries
@@ -62,12 +79,12 @@ public actor SealedVault {
     /// The account's vault, or nil when it has saved nothing yet.
     public func load() async throws -> [String: Any]? {
         guard try await takeOver() != nil else { return nil }
-        return try await call("open", try await signed("open"))["vault"] as? [String: Any]
+        return try await opened(try await call("open", try await signed("open")))
     }
 
     /// The vault this run's key owns now, without taking anything over (nil: this key holds no entry).
     public func peek() async throws -> [String: Any]? {
-        do { return try await call("open", try await signed("open"))["vault"] as? [String: Any] }
+        do { return try await opened(try await call("open", try await signed("open"))) }
         catch let e as SealedVaultError where e.code == "no_entry" { return nil }
     }
 
@@ -76,9 +93,10 @@ public actor SealedVault {
     public func save(_ vault: [String: Any]) async throws -> String {
         let d = try await enrolled()
         let previous = owns ? Self.commitment(of: try await ownEntry(d)) : try await takeOver()
+        let sealed = try Self.sealVault(key: try await keyOf(), scope: scope, vault: vault)
         let ts = Self.now()
-        let sig = try d.key.signature(for: try Self.sealMessage(domain: domain, tenant: tenant, bucket: bucket, timestamp: ts, vault: vault, replaces: previous))
-        var body: [String: Any] = ["vault": vault, "device_pub_key": d.key.publicKeyHex, "identity_hash": d.enrollment.identityHash,
+        let sig = try d.key.signature(for: Self.sealMessage(domain: domain, tenant: tenant, bucket: bucket, timestamp: ts, commitment: Self.commitment(ofSealed: sealed), replaces: previous))
+        var body: [String: Any] = ["sealed": sealed, "device_pub_key": d.key.publicKeyHex, "identity_hash": d.enrollment.identityHash,
                                    "idv_attestation_sig": d.enrollment.signatureHex, "timestamp": ts, "signature": sig.base64EncodedString()]
         if let previous { body["replaces"] = previous }
         guard let commitment = try await call("seal", body)["content_commitment"] as? String else {
@@ -111,9 +129,27 @@ public actor SealedVault {
     }
 
     /// Forgets this run's key (sign-out).
-    public func forget() { device = nil; owns = false }
+    public func forget() { device = nil; owns = false; sealKey = nil }
 
     // MARK: - internals
+
+    /// The account's seal key from the enclave's half and the RA's.
+    private func keyOf() async throws -> Data {
+        if let sealKey { return sealKey }
+        let root = self.root
+        let halves = try await SplitKey.fetchHalves(enclave: sealedEnclave, ledger: ledger, tenant: tenant,
+                                                    scope: SplitKey.storeSealScope(tenant: tenant, bucket: bucket), proof: ["id_token": try await token()]) { ticket in
+            try await self.post(root + "/ledger/wire-half", ["ticket": ticket])
+        }
+        let k = try SplitKey.key(label: SplitKey.storeSealLabel, halves)
+        sealKey = k
+        return k
+    }
+
+    private func opened(_ out: [String: Any]) async throws -> [String: Any]? {
+        guard let sealed = out["sealed"] as? String, !sealed.isEmpty else { return nil }
+        return try Self.openVault(key: try await keyOf(), scope: scope, sealed: sealed)
+    }
 
     private func token() async throws -> String {
         guard let t = try await idToken(), !t.isEmpty else { throw SealedVaultError(status: 401, code: "signed_out", message: "Sign in first.") }
@@ -239,10 +275,33 @@ public actor SealedVault {
         return c
     }
 
-    /// sealedVault.sealMessage: SHA-256 of the seal statement, which the key signs.
-    public static func sealMessage(domain: String, tenant: String, bucket: String, timestamp: Int64, vault: [String: Any], replaces: String?) throws -> Data {
-        let statement = "\(domain)-vault-seal-v1\0\(tenant)\0\(bucket)\0\(timestamp)\0\(replaces ?? "")\0\(try SealedProgram.canonicalValue(vault))"
+    /// sealedVault.sealMessage: SHA-256 of the seal statement (it names the sealed vault's commitment), which the key signs.
+    public static func sealMessage(domain: String, tenant: String, bucket: String, timestamp: Int64, commitment: String, replaces: String?) -> Data {
+        let statement = "\(domain)-vault-seal-v2\0\(tenant)\0\(bucket)\0\(timestamp)\0\(replaces ?? "")\0\(commitment)"
         return Data(SHA256.hash(data: Data(statement.utf8)))
+    }
+
+    /// sealedVault.commitmentOfSealed: sha256 of the sealed text, the commitment the entry names.
+    public static func commitment(ofSealed sealed: String) -> String {
+        SHA256.hash(data: Data(sealed.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// AES-256-GCM under the seal key: base64(iv(12) || ciphertext || tag), bound to the vault's scope (web sealVault).
+    public static func sealVault(key: Data, scope: String, vault: [String: Any]) throws -> String {
+        let box = try AES.GCM.seal(Data(try SealedProgram.canonicalValue(vault).utf8), using: SymmetricKey(data: key), authenticating: Data("vault:\(scope)".utf8))
+        return (Data(box.nonce) + box.ciphertext + box.tag).base64EncodedString()
+    }
+
+    public static func openVault(key: Data, scope: String, sealed: String) throws -> [String: Any] {
+        guard let b = Data(base64Encoded: sealed), b.count >= 28 else { throw SealedVaultError(status: 0, code: "not_openable", message: "not a sealed vault") }
+        do {
+            let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: b.prefix(12)), ciphertext: b.dropFirst(12).dropLast(16), tag: b.suffix(16))
+            let plain = try AES.GCM.open(box, using: SymmetricKey(data: key), authenticating: Data("vault:\(scope)".utf8))
+            guard let v = try JSONSerialization.jsonObject(with: plain) as? [String: Any] else { throw SealedVaultError(status: 0, code: "not_openable", message: "not a vault") }
+            return v
+        } catch let e as SealedVaultError { throw e } catch {
+            throw SealedVaultError(status: 0, code: "not_openable", message: "This vault was not sealed under this account's key")
+        }
     }
 
     /// sealedVault.keyMessage: what the key signs to open or erase.
