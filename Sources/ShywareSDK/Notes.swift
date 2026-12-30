@@ -191,7 +191,7 @@ public enum Notes {
     /// The 32 bytes the tenant authority signs on a mint or a burning payment (to the gate).
     public static func message(tenant: String, envelope: [String: Any]) -> Data { bound("authority-v4", tenant: tenant, envelope: envelope) }
 
-    private static func encapsulate(_ kemPub: Data) throws -> (Data, Data) {
+    static func encapsulate(_ kemPub: Data) throws -> (Data, Data) {
         if #available(iOS 26.0, macOS 26.0, *) {
             let r = try MLKEM768.PublicKey(rawRepresentation: kemPub).encapsulate()
             return (r.encapsulated, r.sharedSecret.withUnsafeBytes { Data($0) })

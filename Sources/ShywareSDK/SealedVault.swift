@@ -43,6 +43,7 @@ public actor SealedVault {
     private let session: URLSession
     private let publishTries: Int
     private let waitNanos: UInt64
+    private let recipient: Bool
 
     private struct Device { let key: VoterKey; let enrollment: ScopeAttestation }
     private var device: Device?
@@ -52,7 +53,7 @@ public actor SealedVault {
                 idToken: @escaping @Sendable () async throws -> String?,
                 items: String = "vault", gateBase: String = "https://attest.thumbprint.us:8443", ledger: String = "community",
                 session: URLSession = .shared, publishTries: Int = 20, waitSeconds: Double = 1.5,
-                ohttpKeyConfigsHex: [String]? = nil) throws {
+                ohttpKeyConfigsHex: [String]? = nil, recipient: Bool = false) throws {
         self.tenant = tenant; self.bucket = bucket; self.domain = domain; self.items = items; self.ledger = ledger
         self.scope = "\(tenant)/store/\(bucket)"
         self.root = (apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase) + "/api"
@@ -74,6 +75,7 @@ public actor SealedVault {
         self.session = session
         self.publishTries = publishTries
         self.waitNanos = UInt64(waitSeconds * 1_000_000_000)
+        self.recipient = recipient
     }
 
     /// The account's vault, or nil when it has saved nothing yet.
@@ -93,7 +95,7 @@ public actor SealedVault {
     public func save(_ vault: [String: Any]) async throws -> String {
         let d = try await enrolled()
         let previous = owns ? Self.commitment(of: try await ownEntry(d)) : try await takeOver()
-        let sealed = try Self.sealVault(key: try await keyOf(), scope: scope, vault: vault)
+        let sealed = try await sealedFor(vault)
         let ts = Self.now()
         let sig = try d.key.signature(for: Self.sealMessage(domain: domain, tenant: tenant, bucket: bucket, timestamp: ts, commitment: Self.commitment(ofSealed: sealed), replaces: previous))
         var body: [String: Any] = ["sealed": sealed, "device_pub_key": d.key.publicKeyHex, "identity_hash": d.enrollment.identityHash,
@@ -117,7 +119,10 @@ public actor SealedVault {
     public func erase() async throws -> Bool {
         if try await takeOver() == nil, !owns { return false }
         let d = try await enrolled()
-        _ = try await call("erase", try await signed("erase"))
+        let tag = recipient ? try Self.replyKeys(sealKey: try await keyOf()).tag : nil
+        var body = try await signed(tag.map { "erase:\($0)" } ?? "erase")
+        if let tag { body["tag"] = tag }
+        _ = try await call("erase", body)
         if let own = try await ownEntry(d), let old = own["submission_id"] as? String {
             let env = try MessengerCrypto.twoListEnvelope(op: "withdraw", scope: scope, scopingId: bucket, key: d.key,
                                                           enrollment: d.enrollment, beacon: try await beacon(), oldSubmissionId: old)
@@ -126,6 +131,21 @@ public actor SealedVault {
         }
         owns = false
         return true
+    }
+
+    /// One of the recipient's answers, opened on this device.
+    public struct Reply: Sendable { public let id: String; public let text: String; public let at: String }
+
+    /// The recipient's answers to this account (recipient class), opened here.
+    public func replies() async throws -> [Reply] {
+        guard recipient else { throw SealedVaultError(status: 0, code: nil, message: "replies are for the recipient class") }
+        let keys = try Self.replyKeys(sealKey: try await keyOf())
+        let list = (try await get("\(root)/\(items)/replies/\(keys.tag)"))["replies"] as? [[String: Any]] ?? []
+        return list.compactMap { r in
+            guard let sealed = r["sealed"] as? String, let packed = Self.unpack(sealed, Self.replyContract), let to = packed["to"] as? [String: Any],
+                  let m = Self.openMail(keys: keys.keys, scope: Self.replyScope(scope, tag: keys.tag), payload: to), let text = m["text"] as? String else { return nil }
+            return Reply(id: r["id"] as? String ?? "", text: text, at: (m["at"] as? String) ?? (r["at"] as? String) ?? "")
+        }
     }
 
     /// Forgets this run's key (sign-out).
@@ -148,7 +168,19 @@ public actor SealedVault {
 
     private func opened(_ out: [String: Any]) async throws -> [String: Any]? {
         guard let sealed = out["sealed"] as? String, !sealed.isEmpty else { return nil }
-        return try Self.openVault(key: try await keyOf(), scope: scope, sealed: sealed)
+        guard recipient else { return try Self.openVault(key: try await keyOf(), scope: scope, sealed: sealed) }
+        guard let me = Self.unpack(sealed, Self.recipientContract)?["self"] as? String else {
+            throw SealedVaultError(status: 0, code: "not_openable", message: "This entry was not sealed for the recipient")
+        }
+        return try Self.openVault(key: try await keyOf(), scope: scope, sealed: me)
+    }
+
+    private func sealedFor(_ vault: [String: Any]) async throws -> String {
+        guard recipient else { return try Self.sealVault(key: try await keyOf(), scope: scope, vault: vault) }
+        guard let kemPub = (try await get("\(root)/\(items)/recipient"))["kem_pub"] as? String, kemPub.count == 2368, Data(hexString: kemPub) != nil else {
+            throw SealedVaultError(status: 404, code: "no_recipient", message: "The recipient has no key yet")
+        }
+        return try Self.sealForRecipient(sealKey: try await keyOf(), recipientKemPubHex: kemPub, scope: scope, entry: vault)
     }
 
     private func token() async throws -> String {
@@ -305,6 +337,75 @@ public actor SealedVault {
     }
 
     /// sealedVault.keyMessage: what the key signs to open or erase.
+    public static let recipientContract = "shystore-recipient-v1"
+    public static let replyContract = "shystore-reply-v1"
+    public static let mailContract = "shymail-v1"
+
+    /// An ML-KEM-768 key from its 64-byte seed (d || z), as web mailKeysFromSeed (CryptoKit on 26+, JavaScriptCore below).
+    public struct MailKeys: Sendable {
+        public let seed: Data
+        public let kemPublicKey: Data
+        public var kemPubHex: String { Notes.hex(kemPublicKey) }
+        public init(seed: Data) throws {
+            guard seed.count == 64 else { throw CryptoKitError.incorrectKeySize }
+            self.seed = seed
+            kemPublicKey = try Notes.oneTimeKemPublicKey(seed: seed)
+        }
+        public func decapsulate(_ cipherText: Data) throws -> Data {
+            if #available(iOS 26.0, macOS 26.0, *) {
+                return try MLKEM768.PrivateKey(seedRepresentation: seed, publicKey: nil).decapsulate(cipherText).withUnsafeBytes { Data($0) }
+            }
+            return try MLDSAJavaScript.shared.kemDecapsulate(seed: seed, cipherText: cipherText)
+        }
+    }
+    public struct ReplyKeys: Sendable { public let keys: MailKeys; public let tag: String }
+
+    /// The account's reply key from its split seal key; tag = sha256(its public key). Same as web replyKeys.
+    public static func replyKeys(sealKey: Data) throws -> ReplyKeys {
+        let keys = try MailKeys(seed: Data(SHA512.hash(data: Data("shyware-store-reply-kem-v1\0".utf8) + sealKey)))
+        return ReplyKeys(keys: keys, tag: Notes.hex(Data(SHA256.hash(data: keys.kemPublicKey))))
+    }
+    public static func replyScope(_ vaultScope: String, tag: String) -> String { "\(vaultScope)/reply/\(tag)" }
+
+    private static func mailKey(_ secret: Data, scope: String) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret), salt: Data(), info: Data("shymail-key-v1\0\(scope)".utf8), outputByteCount: 32)
+    }
+
+    /// web sealMail: a fresh encapsulation to the key, AES-256-GCM under HKDF of the secret, bound to the scope.
+    public static func sealMail(kemPubHex: String, scope: String, message: [String: Any]) throws -> [String: Any] {
+        guard let pub = Data(hexString: kemPubHex) else { throw CryptoKitError.incorrectKeySize }
+        let (ct, secret) = try Notes.encapsulate(pub)
+        let box = try AES.GCM.seal(try JSONSerialization.data(withJSONObject: message), using: mailKey(secret, scope: scope), authenticating: Data(scope.utf8))
+        return ["v": mailContract, "kem_ct": ct.base64EncodedString(), "iv": Data(box.nonce).base64EncodedString(),
+                "ct": (box.ciphertext + box.tag).base64EncodedString()]
+    }
+
+    /// web openMail: the message, or nil when it isn't for these keys.
+    public static func openMail(keys: MailKeys, scope: String, payload: [String: Any]) -> [String: Any]? {
+        guard payload["v"] as? String == mailContract, let ct = Data(base64Encoded: payload["kem_ct"] as? String ?? ""),
+              let iv = Data(base64Encoded: payload["iv"] as? String ?? ""), let box = Data(base64Encoded: payload["ct"] as? String ?? ""), box.count >= 16,
+              let secret = try? keys.decapsulate(ct), let nonce = try? AES.GCM.Nonce(data: iv),
+              let sealedBox = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: box.dropLast(16), tag: box.suffix(16)),
+              let plain = try? AES.GCM.open(sealedBox, using: mailKey(secret, scope: scope), authenticating: Data(scope.utf8)),
+              let m = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any], m["text"] is String else { return nil }
+        return m
+    }
+
+    /// web sealForRecipient: sealed to the recipient, a copy under the account's split key, and the reply key inside.
+    public static func sealForRecipient(sealKey: Data, recipientKemPubHex: String, scope: String, entry: [String: Any]) throws -> String {
+        var message = entry
+        message["text"] = entry["text"] as? String ?? ""
+        message["reply_kem_pub"] = try replyKeys(sealKey: sealKey).keys.kemPubHex
+        let packed: [String: Any] = ["v": recipientContract, "to": try sealMail(kemPubHex: recipientKemPubHex, scope: scope, message: message),
+                                     "self": try sealVault(key: sealKey, scope: scope, vault: entry)]
+        return try JSONSerialization.data(withJSONObject: packed).base64EncodedString()
+    }
+
+    static func unpack(_ b64: String, _ v: String) -> [String: Any]? {
+        guard let d = Data(base64Encoded: b64), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any], o["v"] as? String == v else { return nil }
+        return o
+    }
+
     public static func keyMessage(domain: String, op: String, tenant: String, bucket: String, timestamp: Int64) -> String {
         "\(domain)-vault-\(op)-v1:\(tenant):\(bucket):\(timestamp)"
     }
