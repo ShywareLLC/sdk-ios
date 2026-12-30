@@ -23,23 +23,41 @@ public final class DiditConnect: @unchecked Sendable {
         (UserDefaults.standard.dictionary(forKey: pendingKey)?["url"] as? String).flatMap(URL.init(string:))
     }
 
+    private let startSession: (@Sendable (String) async throws -> DiditSession)?
+
+    /// - Parameters:
+    ///   - ohttpKeyConfigsHex: the enclave's pins (shyconfig identity.attestation_service_ohttp_key_configs_hex); the shared enclave's by default.
+    ///   - startSession: opens the Didit session for a device commitment. Default: the SDK's server route
+    ///     (POST <apiBase>/api/identity/didit-session); a consumer with its own route passes it here.
     public init(tenant: String, apiBase: String, gateBase: String,
                 authHeaders: @escaping @Sendable () async throws -> [String: String],
-                idToken: @escaping @Sendable () async throws -> String, account: String = "holder") {
+                idToken: @escaping @Sendable () async throws -> String, account: String = "holder",
+                ohttpKeyConfigsHex: [String]? = nil,
+                startSession: (@Sendable (String) async throws -> DiditSession)? = nil) {
         self.tenant = tenant
         self.apiBase = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
         self.account = account
         self.authHeaders = authHeaders
         self.idToken = idToken
-        self.pendingKey = "\(tenant).didit.pending"
-        self.gate = TenantEnrollmentClient(gateBase: gateBase)
+        self.startSession = startSession
+        // Per account: a session opened by one account is never finished by another on the same phone.
+        self.pendingKey = "\(tenant).didit.pending.\(account)"
+        self.gate = TenantEnrollmentClient(gateBase: gateBase, ohttpKeyConfigsHex: ohttpKeyConfigsHex)
         self.device = DiditDeviceStore.load(appId: tenant, account: account)
     }
+
+    /// The open session's id, for a consumer that keeps it for its own features.
+    public var pendingSessionId: String? { UserDefaults.standard.dictionary(forKey: pendingKey)?["sessionId"] as? String }
+
+    /// Whether a Didit session opened on this phone waits to be finished.
+    public var verificationPending: Bool { UserDefaults.standard.dictionary(forKey: pendingKey) != nil }
 
     /// Opens a Didit session bound to a secret only this phone holds; returns the URL to visit.
     public func startVerification() async throws -> URL {
         let commitment = try EnrollmentSecretStore.commitment(for: account)
-        let session = try await DiditSessionClient(serverBase: apiBase, headers: authHeaders).start(deviceCommitment: commitment)
+        let session = try await (startSession ?? { [apiBase, authHeaders] commitment in
+            try await DiditSessionClient(serverBase: apiBase, headers: authHeaders).start(deviceCommitment: commitment)
+        })(commitment)
         UserDefaults.standard.set(["sessionId": session.sessionId, "userId": session.userId, "url": session.url.absoluteString], forKey: pendingKey)
         return session.url
     }

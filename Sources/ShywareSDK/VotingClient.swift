@@ -373,34 +373,15 @@ public actor VotingClient {
         ]
     }
 
+    /// After DiditConnect (tenant = the manifest's app id, account = `userId`) enrolls this phone:
+    /// registers its membership (zk polls). A failure here is retried by the first zk cast.
+    public func verified(userId: String) async {
+        guard deviceSecret(for: userId) != nil, (try? manifest.ledgerTenant()) == nil else { return }
+        _ = try? await ensureMembership(userId: userId)
+    }
+
     /// Whether this device holds an enrolled secret for `userId`.
     public func hasDeviceSecret(for userId: String) -> Bool { deviceSecret(for: userId) != nil }
-
-    /// Enrolls this device with the enclave right after the person's Didit
-    /// verification is Approved: the session is consumed and a secret comes
-    /// back, kept in this device's Keychain. Does nothing if already enrolled.
-    /// Throws `EnclaveAttestationError.httpError(409, …)` if the session was
-    /// already used, which means another party enrolled with it first.
-    public func enrollDeviceSecretIfNeeded(userId: String, diditSessionId: String) async throws {
-        guard deviceSecret(for: userId) == nil else { return }
-        guard let enclaveClient else {
-            throw ShywareError.invalidInput("This deployment has no attestation service configured")
-        }
-        // The verification must have been started on this device: only it
-        // holds the secret whose hash the session carries.
-        guard let enrollmentSecret = EnrollmentSecretStore.secretHex(for: userId) else {
-            throw ShywareError.invalidInput("This verification wasn't started on this device; verify again here")
-        }
-        let enrolled = try await enclaveClient.enrollDeviceSecret(sessionId: diditSessionId, userId: userId, enrollmentSecretHex: enrollmentSecret)
-        let record = try JSONSerialization.data(withJSONObject: [
-            "device_id": enrolled.deviceId, "secret_hex": enrolled.secretHex, "identity_key_hex": enrolled.identityKeyHex,
-        ])
-        try voterKeyStore.saveData(record, account: "device-secret:\(userId)")
-        EnrollmentSecretStore.clear(for: userId)
-        // The member registry (zk polls), registered at the scan; a failure
-        // here is retried by the first zk cast.
-        if (try? manifest.ledgerTenant()) == nil { _ = try? await ensureMembership(userId: userId) }
-    }
 
     // MARK: - Member registry (zk polls; core domain/state/membership.go)
 
@@ -467,11 +448,9 @@ public actor VotingClient {
     }
 
     private func deviceSecret(for userId: String) -> (deviceId: String, secretHex: String, identityKeyHex: String)? {
-        guard let data = voterKeyStore.data(account: "device-secret:\(userId)"),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: String],
-              let deviceId = object["device_id"], let secretHex = object["secret_hex"],
-              let identityKeyHex = object["identity_key_hex"] else { return nil }   // older records re-enroll
-        return (deviceId, secretHex, identityKeyHex)
+        // DiditConnect's credential for this account (account = userId): one enrollment for every config.
+        guard let d = DiditDeviceStore.load(appId: manifest.app.id, account: userId) else { return nil }
+        return (d.deviceId, d.secretHex, d.identityKeyHex)
     }
 
     /// An "I voted" stamp for `pollId`: proof, signed by the IDV enclave, that
@@ -490,16 +469,12 @@ public actor VotingClient {
     public func setAttestingUser(_ userId: String?) { attestingUserId = userId }
 
     /// The enclave's statement for this poll's ballot key, proven by this
-    /// device's enrolled secret -- never a Didit session id. `diditSessionId`
-    /// is used only to enroll the device first if it hasn't been. nil when no
+    /// device's enrolled secret (DiditConnect) -- never a Didit session id. nil when no
     /// account is attesting (the ballot then carries no IDV attestation).
     private func attestBallotKey(pollId: String, voterPubKeyHex: String, diditSessionId: String?) async throws -> (signature: Data, identityHash: String)? {
         guard let userId = attestingUserId else { return nil }
         guard let enclaveClient else {
             throw ShywareError.invalidManifest("identity.attestation_service_base_url is not configured")
-        }
-        if deviceSecret(for: userId) == nil, let diditSessionId, !diditSessionId.isEmpty {
-            try await enrollDeviceSecretIfNeeded(userId: userId, diditSessionId: diditSessionId)
         }
         guard let device = deviceSecret(for: userId) else {
             throw ShywareError.invalidInput("This device isn't enrolled; verify your identity on it first")

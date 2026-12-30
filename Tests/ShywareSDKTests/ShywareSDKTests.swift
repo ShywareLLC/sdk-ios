@@ -354,7 +354,8 @@ final class ShywareSDKTests: XCTestCase {
         let scope = UUID().uuidString
         let store = KeychainVoterKeyStore(appId: manifest.app.id, storageScope: scope)
         defer { store.deleteAll() }
-        try store.saveData(JSONSerialization.data(withJSONObject: ["device_id": UUID().uuidString, "secret_hex": String(repeating: "ab", count: 32), "identity_key_hex": String(repeating: "cd", count: 32)]), account: "device-secret:u1")
+        try DiditDeviceStore.save(DiditDevice(userId: "u1", deviceId: UUID().uuidString, secretHex: String(repeating: "ab", count: 32), identityKeyHex: String(repeating: "cd", count: 32)), appId: manifest.app.id, account: "u1")
+        defer { DiditDeviceStore.delete(appId: manifest.app.id, account: "u1") }
         let client = try VotingClient.from(manifest, storageScope: scope, session: session)
         await client.setAttestingUser("u1")
         let identityHash = String(repeating: "e", count: 64)
@@ -412,7 +413,8 @@ final class ShywareSDKTests: XCTestCase {
         let scope = UUID().uuidString
         let store = KeychainVoterKeyStore(appId: manifest.app.id, storageScope: scope)
         defer { store.deleteAll() }
-        try store.saveData(JSONSerialization.data(withJSONObject: ["device_id": "d1", "secret_hex": String(repeating: "00", count: 32), "identity_key_hex": String(repeating: "11", count: 32)]), account: "device-secret:u1")
+        try DiditDeviceStore.save(DiditDevice(userId: "u1", deviceId: "d1", secretHex: String(repeating: "00", count: 32), identityKeyHex: String(repeating: "11", count: 32)), appId: manifest.app.id, account: "u1")
+        defer { DiditDeviceStore.delete(appId: manifest.app.id, account: "u1") }
         let client = try VotingClient.from(manifest, storageScope: scope, session: session)
         await client.setAttestingUser("u1")
         var attest: [String: Any]?

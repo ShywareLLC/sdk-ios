@@ -186,24 +186,6 @@ public actor EnclaveAttestationClient {
         }
     }
 
-    /// Calls `POST /device-secret/enroll` right after the person's Didit
-    /// verification is Approved. The enclave re-checks the session, consumes
-    /// it for good (a session id is useless to anyone afterwards), and returns
-    /// a secret only this device and the enclave hold.
-    ///
-    /// - Throws: `EnclaveAttestationError.httpError(409, …)` when the session
-    ///   was already used to enroll a device.
-    public func enrollDeviceSecret(sessionId: String, userId: String, enrollmentSecretHex: String) async throws -> (deviceId: String, secretHex: String, identityKeyHex: String) {
-        struct Enrolled: Decodable { let device_id: String; let secret_hex: String; let identity_key_hex: String }
-        let enrolled: Enrolled = try await postJSON("/device-secret/enroll", [
-            "session_id": sessionId, "user_id": userId, "enrollment_secret": enrollmentSecretHex,
-        ])
-        guard Data(hexString: enrolled.secret_hex)?.count == 32, Data(hexString: enrolled.identity_key_hex)?.count == 32 else {
-            throw EnclaveAttestationError.invalidSignatureHex
-        }
-        return (enrolled.device_id, enrolled.secret_hex, enrolled.identity_key_hex)
-    }
-
     /// Calls `POST /vote-share/attest-key`: the device proves it holds its
     /// enrolled secret (an HMAC over account, device, key and time) and the
     /// enclave vouches that `pubKeyHex` (this device's vote-sharing key) is

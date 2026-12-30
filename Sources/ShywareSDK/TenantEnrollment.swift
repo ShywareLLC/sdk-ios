@@ -92,6 +92,7 @@ public struct DiditSession: Sendable, Equatable {
     public let sessionId: String
     public let userId: String
     public let url: URL
+    public init(sessionId: String, userId: String, url: URL) { self.sessionId = sessionId; self.userId = userId; self.url = url }
 }
 
 /// The client half of the SDK's server route `POST /api/identity/didit-session`
@@ -126,15 +127,19 @@ public struct DiditSessionClient: Sendable {
     }
 }
 
-/// The enclave calls for tenant enrollment.
+/// The enclave calls, for every config. Every call is sealed with Oblivious HTTP (EnclaveTransport):
+/// to ohttpKeyConfigsHex when given, to the shared enclave's pins on its host.
 public actor TenantEnrollmentClient {
     private let gateBase: String
     private let session: URLSession
+    private let ohttpConfig: Data?
 
     /// - Parameter gateBase: the enrollment authority (enclave) URL, e.g. https://attest.thumbprint.us:8443
-    public init(gateBase: String, session: URLSession = .shared) {
+    /// - Parameter ohttpKeyConfigsHex: the enclave's pins (shyconfig identity.attestation_service_ohttp_key_configs_hex).
+    public init(gateBase: String, session: URLSession = .shared, ohttpKeyConfigsHex: [String]? = nil) {
         self.gateBase = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
         self.session = session
+        self.ohttpConfig = EnclaveTransport.config(gateBase: gateBase, configsHex: ohttpKeyConfigsHex)
     }
 
     /// Trades an approved Didit session, once, for this device's credential.
@@ -292,7 +297,7 @@ public actor TenantEnrollmentClient {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await EnclaveTransport.send(req, gateBase: gateBase, config: ohttpConfig, session: session)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (status, (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])
     }
