@@ -387,4 +387,3 @@ public struct ShyFullConfig: Codable, Sendable {
     /// Resolved contracts config — prefers `contracts`, falls back to `financing`.
     public var resolvedContracts: ContractsConfig? { contracts ?? financing }
 }
-public typealias KeyboxClient = StoreClient

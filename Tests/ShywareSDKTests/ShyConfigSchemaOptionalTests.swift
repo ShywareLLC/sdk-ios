@@ -18,7 +18,6 @@ final class ShyConfigSchemaOptionalTests: XCTestCase {
         XCTAssertFalse(config.identity.kycRequired)
         XCTAssertEqual(config.identity.issuerDid, "did:prism:abc")
         XCTAssertEqual(config.receipts.highRiskRegionBlocklist, [])
-        XCTAssertNoThrow(try SharesClient.from(config))
     }
 
     func testBigglomManifestDecodes() throws {

@@ -46,16 +46,15 @@ Each client is constructed from a `ShyConfig` manifest decoded from `shyconfig.j
 | Client | Contract version | Domain |
 |---|---|---|
 | `VotingClient` | `shyvoting-v1` | Elections / referenda |
-| `WireClient` | `shywire-v1` | Private value transfer |
-| `SharesClient` | `shyshares-v1` | DAO governance / tokenized equity |
-| `CustodyClient` | `shycustody-v1` | Physical commodity custody |
-| `ContractsClient` | `shycontracts-v1` | Revenue-based financing |
-| `StoreClient` | `shystore-v1` | Sealed anonymous store |
-| `StreamClient` | `shystream-v1` | Anonymous stream segments |
-| `ChatClient` | `shychat-v1` | End-to-end sealed messaging |
-| `BrowserClient` | `shybrowser-v1` | Anonymous browser analytics |
-| `BetsClient` | `shybets-v1` | Anonymous prediction markets |
-| `LotsClient` | `shylots-v1` | Sealed-bid auction lots |
+| `TenantBallot` | community tenants | Ballots on tenant polls (one vote step) |
+| `TwoListSubmitter` | every core | The one submitter (dispatch, cover traffic, presence) |
+| `Messenger` | `shychat-v1` | Conversations on the community ledger |
+| `NotesClient` / `NotesWallet` | `shywire-v1` | Hidden-amount notes |
+| `CamClient` | `shycam` | Creator and provider streams |
+| `SealedProgram` | contracts, lots, bets | Sealed (or public) program records |
+| `SealedVault` | `shystore-v1` | A signed-in account's sealed vault |
+
+The legacy per-embodiment clients (`WireClient`, `SharesClient`, `CustodyClient`, `ContractsClient`, `StoreClient`, `StreamClient`, `ChatClient`, `BrowserClient`, `BetsClient`, `LotsClient`, `RestClient`) were removed in 0.3.77: every core now writes through the community ledger with the clients above.
 
 ---
 
@@ -159,56 +158,6 @@ public struct BallotResult {
     public let ballotNonce: String   // local nonce; used for ballot-inclusion proof
     public let identityHash: String  // H(commitment || pollId) — never sent to IDV
     public let txJson: String        // full transaction payload (audit trail)
-}
-```
-
-### `TransferResult` (WireClient)
-
-```swift
-public struct TransferResult {
-    public let transferId: String       // direction-free List-1 identifier
-    public let submissionNonce: String
-    public let nullifier: String
-    public let txJson: String?
-    public var submissionId: String { transferId }  // cross-platform alias
-}
-```
-
-### `SupplyResult` (WireClient)
-
-```swift
-public struct SupplyResult {
-    public let assetId: String
-    public let totalSupply: Int64
-    public let circulatingSupply: Int64
-    public var totalUSDCe: Int64 { totalSupply }  // USDCe deployment alias
-}
-```
-
-### `CountResult` (WireClient)
-
-Contains the two-list count-match invariant fields:
-
-```swift
-public struct CountResult {
-    public let transferId: String
-    public let count: Int64
-    public let l1Count: Int64    // List-1 record count (direction-free submissions)
-    public let l2Count: Int64    // List-2 record count (identity registrations)
-    public let countMatch: Bool  // l1Count == l2Count — the structural invariant
-}
-```
-
-### `AttestationResult` (WireClient, VotingClient, SharesClient)
-
-```swift
-public struct AttestationResult {
-    public let scopingId: String
-    public let l1MerkleRoot: String
-    public let l2MerkleRoot: String
-    public let signature: String     // HSM-signed period-close attestation
-    public let attestedAt: Int64
-    public var attestation: String { signature }
 }
 ```
 

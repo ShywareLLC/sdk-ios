@@ -10,7 +10,7 @@ public protocol SealerKeyProvider: Sendable {
     func deriveSealerKey(config: ShyConfig, input: IdentityInput) throws -> Data
 }
 
-// MARK: - AES-256-GCM sealing helpers (internal, used by StoreClient/ChatClient/BrowserClient)
+// MARK: - AES-256-GCM sealing helpers (internal)
 
 /// Sealed envelope written to List 1 in canonical state.
 struct SealedEnvelope: Codable, Sendable {
