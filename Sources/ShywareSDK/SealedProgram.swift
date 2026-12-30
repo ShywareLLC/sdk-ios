@@ -9,6 +9,10 @@ import CryptoKit
 // reconciling authority. A config declares only its domain ("vau", "yard"),
 // its route noun ("contracts", "lots") and its terms fields.
 //
+// sealed: false is the server's public mode (Book's order book): the ballot's
+// choice is in the clear on the chain and the terms are checked against it, so
+// no salt is sent.
+//
 // No sign-in header goes with terms or reads: the ballot key authorizes them.
 
 public final class SealedProgram: @unchecked Sendable {
@@ -37,14 +41,16 @@ public final class SealedProgram: @unchecked Sendable {
     public let tenant: String
     public let apiBase: String
     public let wallet: BallotWallet
+    public let sealed: Bool
     private let session: URLSession
 
-    public init(domain: String, items: String, tenant: String, apiBase: String, wallet: BallotWallet, session: URLSession = .shared) {
+    public init(domain: String, items: String, tenant: String, apiBase: String, wallet: BallotWallet, sealed: Bool = true, session: URLSession = .shared) {
         self.domain = domain
         self.items = items
         self.tenant = tenant
         self.apiBase = apiBase
         self.wallet = wallet
+        self.sealed = sealed
         self.session = session
     }
 
@@ -54,14 +60,16 @@ public final class SealedProgram: @unchecked Sendable {
     @discardableResult
     public func commit(_ itemId: String, choice: String, terms: [String: Term]) async throws -> [String: Any] {
         guard wallet.didit.isVerified else { throw NotesWallet.Failure(message: "Verify with Didit on this phone first.") }
-        let (ballot, _) = try await wallet.cast(itemId, choices: [choice], sealed: true)
+        let (ballot, _) = try await wallet.cast(itemId, choices: [choice], sealed: sealed)
         guard try await wallet.released(itemId, ballotId: ballot.submissionId) else {
             throw NotesWallet.Failure(message: "The ledger hasn't published it yet. Try again shortly.")
         }
-        guard let salt = ballot.sealed?.salt else { throw NotesWallet.Failure(message: "The ballot wasn't sealed.") }
+        let salt = ballot.sealed?.salt
+        if sealed && salt == nil { throw NotesWallet.Failure(message: "The ballot wasn't sealed.") }
         let key = try wallet.key(itemId)
         let sig = try key.signature(for: Self.termsMessage(domain: domain, tenant: tenant, pollId: itemId, ballotId: ballot.submissionId, terms: terms))
-        var body: [String: Any] = ["voter_pub_key": key.publicKeyHex, "ballot_id": ballot.submissionId, "salt": salt]
+        var body: [String: Any] = ["voter_pub_key": key.publicKeyHex, "ballot_id": ballot.submissionId]
+        if sealed, let salt { body["salt"] = salt }
         for (k, v) in terms { body[k] = v.json }
         body["signature"] = sig.base64EncodedString()
         return try await post("/api/\(items)/\(Self.enc(itemId))/terms", body)

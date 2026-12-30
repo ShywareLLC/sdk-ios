@@ -17,6 +17,12 @@ final class SealedProgramTests: XCTestCase {
         XCTAssertEqual(hex(m), "159e7a4149ad69f5ff72a51122611a3c952ca5ab696314094d8b1ad5cd1e3830")
     }
 
+    func testBookTermsMatchTheServer() {
+        let m = SealedProgram.termsMessage(domain: "book", tenant: "book-com", pollId: "e1", ballotId: String(repeating: "d", count: 64),
+                                           terms: ["choice": .string("home:back"), "odds_x100": .int(250), "stake_cents": .int(1200), "funding_ref": .null])
+        XCTAssertEqual(hex(m), "f1eb3cf91ff0dd8b1623d447c4655c20759a909f48f21ce4c197610d1554aa9b")
+    }
+
     func testMineMessageIsTheServers() {
         XCTAssertEqual(SealedProgram.mineMessage(domain: "yard", tenant: "shylots-yard", pollId: "l1", timestamp: 1700000000),
                        "yard-mine-v1:shylots-yard:l1:1700000000")
