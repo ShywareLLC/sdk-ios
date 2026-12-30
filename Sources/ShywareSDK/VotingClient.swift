@@ -86,7 +86,7 @@ public actor VotingClient {
     private var signals: RuntimeSignals
     private let receiptStore: KeychainReceiptStore
     private let voterKeyStore: KeychainVoterKeyStore
-    private var coverTraffic: CoverTrafficAdapter?
+    private var relaySubmitterCache: TwoListSubmitter?
     private let session: URLSession
     private let assertionProvider: ShyAssertionProvider?
     private let firebaseIDTokenProvider: ShyFirebaseIDTokenProvider?
@@ -188,41 +188,35 @@ public actor VotingClient {
     /// Stop on background/sign-out. iOS cannot promise continuous background traffic.
     public func startCoverTraffic() async throws {
         guard manifest.deployment.submissionDispatch == "cover_traffic" else { return }
-        if coverTraffic == nil {
-            coverTraffic = try CoverTrafficAdapter(ratePerMinute: manifest.deployment.coverTrafficRate ?? 10) { [weak self] bytes in
-                guard let self else { throw CancellationError() }
-                return try await self.sendDispatch(bytes)
-            }
-        }
-        await coverTraffic?.start()
+        try await relaySubmitter().startCoverTraffic(ratePerMinute: manifest.deployment.coverTrafficRate ?? 10)
     }
 
     public func stopCoverTraffic() async {
-        await coverTraffic?.stop()
+        await relaySubmitterCache?.stopCoverTraffic()
     }
 
-    private func sendDispatch(_ bytes: Data) async throws -> Data {
+    /// The one submitter (TwoListSubmitter) with the relay's two kinds: every dispatch (real or decoy)
+    /// carries this device's App Attest assertion over its exact padded envelope, the sign-in bearer
+    /// and the posture; replies hand back the presence challenge. Without cover traffic in the
+    /// manifest, writes go plain to the kind's path.
+    private func relaySubmitter() throws -> TwoListSubmitter {
+        if let relaySubmitterCache { return relaySubmitterCache }
         let submitBase = manifest.api.submitBaseURL ?? manifest.api.baseURL
-        let base = submitBase.hasSuffix("/") ? String(submitBase.dropLast()) : submitBase
-        guard let url = URL(string: base + "/dispatch") else { throw ShywareError.invalidInput("Invalid dispatch URL") }
-        var req = URLRequest(url: url, timeoutInterval: 30)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = bytes
-        try await injectAuth(&req, requestData: bytes)
-        let (data, response) = try await session.data(for: req)
-        try validate(response: response)
-        guard data.count == CoverTrafficAdapter.envelopeBytes,
-              let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let status = result["status"] as? Int,
-              let body = result["body"] as? [String: Any] else {
-            throw ShywareError.apiError("Invalid dispatch response")
-        }
-        applyRecoveryLocation(result)
-        guard (200..<300).contains(status) else {
-            throw ShywareError.http(statusCode: status, message: body["error"] as? String ?? "Dispatch rejected")
-        }
-        return try JSONSerialization.data(withJSONObject: body)
+        let attest = manifest.api.requiresAuth && manifest.api.authScheme == "app_attest" ? assertionProvider : nil
+        let bearer = firebaseIDTokenProvider
+        let submitter = try TwoListSubmitter(
+            ledgerBase: submitBase, core: "cast", session: session,
+            headers: { (try await bearer?()).map { ["Authorization": "Bearer \($0)"] } ?? [:] },
+            writeOnly: { [weak self] in await self?.effectivePosture().writeOnly ?? true },
+            dispatch: manifest.deployment.submissionDispatch == "cover_traffic",
+            paths: ["cast": "/ballots", "update": "/ballots/update"],
+            bodyHeaders: { body in
+                guard let attest, let token = try? await attest(body) else { return [:] }
+                return ["X-Attest-Token": String(decoding: token, as: UTF8.self), "X-Attest-Platform": "ios"]
+            },
+            onReply: { [weak self] reply in await self?.applyRecoveryLocation(reply) })
+        relaySubmitterCache = submitter
+        return submitter
     }
 
     private func applyRecoveryLocation(_ response: [String: Any]) {
@@ -1258,29 +1252,10 @@ public actor VotingClient {
     }
 
     private func post(_ path: String, body: [String: Any]) async throws {
-        let bodyData = try JSONSerialization.data(withJSONObject: body)
-        let data: Data
-        if manifest.deployment.submissionDispatch == "cover_traffic", path == "/ballots" || path == "/ballots/update" {
-            guard let coverTraffic else { throw ShywareError.apiError("Start cover traffic before submitting ballots") }
-            data = try await coverTraffic.submit(kind: path == "/ballots" ? "cast" : "update", body: bodyData)
-        } else {
-            let submitBase = manifest.api.submitBaseURL ?? manifest.api.baseURL
-            let base = submitBase.hasSuffix("/") ? String(submitBase.dropLast()) : submitBase
-            guard let url = URL(string: base + path) else { throw ShywareError.invalidInput("Invalid URL") }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = bodyData
-            try await injectAuth(&req, requestData: bodyData)
-            let (received, response) = try await session.data(for: req)
-            try validate(response: response)
-            data = received
-        }
         if path == "/ballots" || path == "/ballots/update" {
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw ShywareError.apiError("Invalid ballot submission response")
-            }
-            applyRecoveryLocation(json)
+            let json: [String: Any]
+            do { json = try await relaySubmitter().submit(body, kind: path == "/ballots" ? "cast" : "update") }
+            catch let refusal as TwoListRefusal { throw ShywareError.http(statusCode: refusal.status, message: refusal.message) }
             if let error = json["error"] { throw ShywareError.apiError("Ballot submission rejected: \(error)") }
             if json["queued"] as? Bool == true { return }
             guard let result = json["result"] as? [String: Any],
@@ -1288,7 +1263,19 @@ public actor VotingClient {
                   check["code"] as? Int == 0, applied["code"] as? Int == 0 else {
                 throw ShywareError.apiError("The ledger did not accept this ballot")
             }
+            return
         }
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        let submitBase = manifest.api.submitBaseURL ?? manifest.api.baseURL
+        let base = submitBase.hasSuffix("/") ? String(submitBase.dropLast()) : submitBase
+        guard let url = URL(string: base + path) else { throw ShywareError.invalidInput("Invalid URL") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = bodyData
+        try await injectAuth(&req, requestData: bodyData)
+        let (_, response) = try await session.data(for: req)
+        try validate(response: response)
     }
 
     /// Injects authentication into a request based on api.auth_scheme.

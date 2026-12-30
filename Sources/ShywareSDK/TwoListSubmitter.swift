@@ -25,74 +25,99 @@ public struct TwoListRefusal: Error, LocalizedError, @unchecked Sendable {
 ///                     keeps the linkage, so the entry is recoverable from a
 ///                     safe country.
 ///
-/// Cores: "voting", "store", "chat", "cam", "notes".
+/// Cores: "voting", "store", "chat", "cam", "notes". Thumbprint's relay sends
+/// two kinds through the same submitter ("cast" to /ballots, "update" to
+/// /ballots/update: `paths`), each request carrying headers made over its exact
+/// bytes (`bodyHeaders`: App Attest), and reads its presence challenge off
+/// every reply (`onReply`).
 public actor TwoListSubmitter {
     public nonisolated let core: String
     private let root: String
     private let session: URLSession
     private let headers: @Sendable () async throws -> [String: String]
     private let writeOnly: @Sendable () async -> Bool
+    private let paths: [String: String]
+    private let kinds: Set<String>
+    private let bodyHeaders: (@Sendable (Data) async throws -> [String: String])?
+    private let onReply: (@Sendable ([String: Any]) async -> Void)?
     private var dispatchRoute: Bool
     private var cover: CoverTrafficAdapter?
 
+    /// - Parameters:
+    ///   - paths: every kind this submitter sends, with the path a plain submit takes. Default: `core` to /submit.
+    ///   - bodyHeaders: headers made over the exact bytes of each request (App Attest's X-Attest-Token).
+    ///   - onReply: sees every reply body, framed or plain.
     public init(ledgerBase: String, core: String, session: URLSession = .shared,
                 headers: @escaping @Sendable () async throws -> [String: String] = { [:] },
                 writeOnly: @escaping @Sendable () async -> Bool = { false },
-                dispatch: Bool = true) throws {
-        guard CoverTrafficAdapter.validKind(core) else { throw ShywareError.invalidInput("Invalid core") }
+                dispatch: Bool = true, paths: [String: String] = [:],
+                bodyHeaders: (@Sendable (Data) async throws -> [String: String])? = nil,
+                onReply: (@Sendable ([String: Any]) async -> Void)? = nil) throws {
+        let paths = paths.isEmpty ? [core: "/submit"] : paths
+        guard paths.keys.allSatisfy(CoverTrafficAdapter.validKind), paths[core] != nil else { throw ShywareError.invalidInput("Invalid core") }
         self.core = core
         self.root = ledgerBase.hasSuffix("/") ? String(ledgerBase.dropLast()) : ledgerBase
         self.session = session; self.headers = headers; self.writeOnly = writeOnly
         self.dispatchRoute = dispatch
+        self.paths = paths; self.kinds = Set(paths.keys)
+        self.bodyHeaders = bodyHeaders; self.onReply = onReply
     }
 
-    private func request(_ path: String, contentType: String? = nil) async throws -> URLRequest {
+    private func request(_ path: String, contentType: String? = nil, body: Data? = nil) async throws -> URLRequest {
         guard let url = URL(string: root + path) else { throw EnclaveAttestationError.invalidURL }
         var req = URLRequest(url: url)
         if let contentType { req.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         for (k, v) in try await headers() { req.setValue(v, forHTTPHeaderField: k) }
         if await writeOnly() { req.setValue("write_only", forHTTPHeaderField: "X-Shyware-Posture") }
+        if let body {
+            req.httpMethod = "POST"; req.httpBody = body
+            if let bodyHeaders { for (k, v) in try await bodyHeaders(body) { req.setValue(v, forHTTPHeaderField: k) } }
+        }
         return req
     }
 
     private func call(_ path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
-        var req = try await request(path, contentType: body == nil ? nil : "application/json")
-        if let body { req.httpMethod = "POST"; req.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        let bytes = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        let req = try await request(path, contentType: body == nil ? nil : "application/json", body: bytes)
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let out = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+        await onReply?(out)
         guard (200..<300).contains(status) else { throw TwoListRefusal(status: status, body: out) }
         return out
     }
 
     /// One dispatch on the wire: the frame {status, body}, or nil when this server has no dispatch route.
     private func sendDispatch(_ bytes: Data) async throws -> [String: Any]? {
-        var req = try await request("/dispatch", contentType: "application/octet-stream")
-        req.httpMethod = "POST"; req.httpBody = bytes
+        let req = try await request("/dispatch", contentType: "application/octet-stream", body: bytes)
         let (data, response) = try await session.data(for: req)
         if [404, 405, 415].contains((response as? HTTPURLResponse)?.statusCode ?? 0) { return nil }
         guard let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], frame["status"] is NSNumber else { return nil }
+        await onReply?(frame)
         return frame
     }
 
-    private static func unwrap(_ frame: [String: Any]?) throws -> [String: Any] {
+    private func unwrap(_ frame: [String: Any]?) async throws -> [String: Any] {
         guard let status = (frame?["status"] as? NSNumber)?.intValue else { throw TwoListRefusal(status: 502, body: ["error": "Not a dispatch reply"]) }
         let body = frame?["body"] as? [String: Any] ?? [:]
+        await onReply?(body)
         guard status < 300 else { throw TwoListRefusal(status: status, body: body) }
         return body
     }
 
-    public func submit(_ envelope: [String: Any]) async throws -> [String: Any] {
+    public func submit(_ envelope: [String: Any], kind: String? = nil) async throws -> [String: Any] {
+        let kind = kind ?? core
+        guard let path = paths[kind] else { throw ShywareError.invalidInput("Invalid dispatch kind") }
         let body = try JSONSerialization.data(withJSONObject: envelope)
         if let cover {
-            let reply = try await cover.submit(kind: core, body: body)
-            return try Self.unwrap((try? JSONSerialization.jsonObject(with: reply)) as? [String: Any])
+            let reply = try await cover.submit(kind: kind, body: body)
+            return try await unwrap((try? JSONSerialization.jsonObject(with: reply)) as? [String: Any])
         }
         if dispatchRoute {
-            if let frame = try await sendDispatch(try CoverTrafficAdapter.encode(kind: core, body: body, kinds: [core])) { return try Self.unwrap(frame) }
+            if let frame = try await sendDispatch(try CoverTrafficAdapter.encode(kind: kind, body: body, kinds: kinds)) { return try await unwrap(frame) }
             dispatchRoute = false // an older server: plain submits from now on
         }
-        return try await call("/submit", body: envelope)
+        return try await call(path, body: envelope)
     }
 
     public func beacon() async throws -> [String: Any] { try await call("/beacon") }
@@ -101,7 +126,7 @@ public actor TwoListSubmitter {
     /// Starts cover traffic: one dispatch per slot (a real write, or a dummy).
     public func startCoverTraffic(ratePerMinute: Double = 6) async throws {
         guard cover == nil else { return }
-        let adapter = try CoverTrafficAdapter(ratePerMinute: ratePerMinute, kinds: [core]) { [weak self] bytes in
+        let adapter = try CoverTrafficAdapter(ratePerMinute: ratePerMinute, kinds: kinds) { [weak self] bytes in
             guard let self, let frame = try await self.sendDispatch(bytes) else {
                 throw TwoListRefusal(status: 404, body: ["error": "This server has no dispatch route"])
             }
