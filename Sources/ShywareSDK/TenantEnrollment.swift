@@ -275,6 +275,17 @@ public actor TenantEnrollmentClient {
         return out
     }
 
+    /// The same approval for a two-list core (store, chat, cam) on a sign-in tenant, proven with the
+    /// account's ID token (web twoListClient recoverAndReplace). `data` is the replace or withdraw
+    /// envelope's data; the approval binds that exact write. Returns the approval for the RA's co-sign.
+    public func authorizeTwoListRecovery(idToken: String, ledger: String, scope: String, op: String, devicePubHex: String, data: [String: Any]) async throws -> [String: Any] {
+        guard op == "replace" || op == "withdraw" else { throw EnrollmentRefusal(status: 0, code: nil, message: "recovery replaces or withdraws") }
+        let body: [String: Any] = ["ledger": ledger, "scope": scope, "op": op, "voter_pub_key": devicePubHex, "data": data, "id_token": idToken]
+        let (status, out) = try await postRaw("/recovery/tenant/authorize", body)
+        guard (200..<300).contains(status) else { throw refusal(status, out) }
+        return out
+    }
+
     private func postRaw(_ path: String, _ body: [String: Any]) async throws -> (Int, [String: Any]) {
         guard let url = URL(string: gateBase + path) else { throw EnclaveAttestationError.invalidURL }
         var req = URLRequest(url: url)

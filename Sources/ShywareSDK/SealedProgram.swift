@@ -155,6 +155,31 @@ public final class SealedProgram: @unchecked Sendable {
         }.joined(separator: ",") + "}"
     }
 
+    /// ballotRules.canonical of any JSON value (as JSONSerialization reads it, or built from Swift
+    /// dictionaries and arrays): object keys sorted as JavaScript sorts them (UTF-16 code units), arrays
+    /// in order, strings as JSON.stringify writes them, whole numbers, booleans and null.
+    public static func canonicalValue(_ value: Any?) throws -> String {
+        switch value {
+        case nil, is NSNull: return "null"
+        case let s as String: return jsString(s)
+        case let n as NSNumber:
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
+            guard n.doubleValue == n.doubleValue.rounded(), abs(n.doubleValue) < 9_007_199_254_740_992 else {
+                throw Refused(message: "canonical JSON holds whole numbers only", status: 0, code: nil)
+            }
+            return String(n.int64Value)
+        case let t as Term:
+            return try canonicalValue(t.json)
+        case let o as [String: Any]:
+            let keys = o.keys.sorted { Array($0.utf16).lexicographicallyPrecedes(Array($1.utf16)) }
+            return "{" + (try keys.map { jsString($0) + ":" + (try canonicalValue(o[$0]!)) }).joined(separator: ",") + "}"
+        case let a as [Any]:
+            return "[" + (try a.map { try canonicalValue($0) }).joined(separator: ",") + "]"
+        default:
+            throw Refused(message: "canonical JSON holds objects, arrays, strings, whole numbers, booleans or null", status: 0, code: nil)
+        }
+    }
+
     /// sealedProgram.termsMessage: what the ballot key signs to hand over its terms.
     public static func termsMessage(domain: String, tenant: String, pollId: String, ballotId: String, terms: [String: Term]) -> Data {
         Data(SHA256.hash(data: Data("\(domain)-commitment-terms-v1\0\(tenant)\0\(pollId)\0\(ballotId)\0\(canonical(terms))".utf8)))

@@ -53,24 +53,33 @@ public enum MessengerCrypto {
 
     public struct Envelope: @unchecked Sendable { public let envelope: [String: Any]; public let submissionId: String }
 
-    /// One two-list write: op "submit" (with payloadJSON) or "withdraw" (with oldSubmissionId).
+    /// One chat write: op "submit" (with payloadJSON) or "withdraw" (with oldSubmissionId).
     public static func envelope(op: String, tenant: String, conversationId: String, key: VoterKey, enrollment: ScopeAttestation,
                                 beacon: TenantBallot.Beacon, payloadJSON: String? = nil, oldSubmissionId: String? = nil,
                                 nonceHex: String? = nil) throws -> Envelope {
-        guard op == "submit" || op == "withdraw", (op == "submit") == (payloadJSON != nil),
+        guard op == "submit" || op == "withdraw" else { throw EnrollmentRefusal(status: 0, code: nil, message: "op must be submit or withdraw") }
+        return try twoListEnvelope(op: op, scope: scope(tenant: tenant, conversationId: conversationId), scopingId: conversationId, key: key,
+                                   enrollment: enrollment, beacon: beacon, payloadJSON: payloadJSON, oldSubmissionId: oldSubmissionId, nonceHex: nonceHex)
+    }
+
+    /// One write to any two-list core (web twoListClient buildEnvelope): op "submit" (payloadJSON),
+    /// "replace" (payloadJSON + oldSubmissionId) or "withdraw" (oldSubmissionId). scope is "<tenant>/<core>/<scopingId>".
+    public static func twoListEnvelope(op: String, scope: String, scopingId: String, key: VoterKey, enrollment: ScopeAttestation,
+                                       beacon: TenantBallot.Beacon, payloadJSON: String? = nil, oldSubmissionId: String? = nil,
+                                       nonceHex: String? = nil) throws -> Envelope {
+        guard ["submit", "replace", "withdraw"].contains(op), (op == "withdraw") == (payloadJSON == nil),
               op == "submit" || oldSubmissionId?.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
-        else { throw EnrollmentRefusal(status: 0, code: nil, message: "submit carries a payload; withdraw names oldSubmissionId") }
+        else { throw EnrollmentRefusal(status: 0, code: nil, message: "submit and replace carry a payload; replace and withdraw name oldSubmissionId") }
         let nonce = nonceHex ?? randomHex()
         let beaconHash = beacon.hash.lowercased()
-        let sig = try key.signature(for: Data(deviceMessage(op: op, nonceHex: nonce, scope: scope(tenant: tenant, conversationId: conversationId),
-                                                            payloadJSON: payloadJSON).utf8))
+        let sig = try key.signature(for: Data(deviceMessage(op: op, nonceHex: nonce, scope: scope, payloadJSON: payloadJSON).utf8))
         var data: [String: Any] = [
-            "scoping_id": conversationId, "device_pub_key": key.publicKeyHex, "identity_hash": enrollment.identityHash,
+            "scoping_id": scopingId, "device_pub_key": key.publicKeyHex, "identity_hash": enrollment.identityHash,
             "idv_attestation_sig": enrollment.signatureHex, "submission_nonce": nonce, "beacon_block_hash": beaconHash,
             "beacon_block_height": beacon.height, "device_sig": sig.base64EncodedString(),
         ]
         if let payloadJSON { data["payload_json"] = payloadJSON }
-        if let oldSubmissionId { data["old_submission_id"] = oldSubmissionId }
+        if op != "submit", let oldSubmissionId { data["old_submission_id"] = oldSubmissionId }
         return Envelope(envelope: ["op": op, "data": data], submissionId: TenantBallot.submissionId(beaconHashHex: beaconHash, nonceHex: nonce))
     }
 }
