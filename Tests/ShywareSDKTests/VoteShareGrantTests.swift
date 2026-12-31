@@ -3,15 +3,13 @@ import CryptoKit
 @testable import ShywareSDK
 
 final class VoteShareGrantTests: XCTestCase {
-    /// The reconciling authority (voteShareGrants.cjs grantMessage) signs over
-    /// exactly these bytes; any drift breaks every grant.
-    func testGrantMessageMatchesTheServerFormat() {
-        let grant: [String: Any] = [
-            "v": 1, "grant_id": "6f1c0e4a-0000-4000-8000-000000000001", "purpose": "vote_share", "scope": "all_votes",
-            "grantor_uid": "alice", "grantee_uid": "bob", "issued_at": "2026-11-16T16:00:00Z",
-        ]
-        XCTAssertEqual(VotingClient.voteShareGrantMessage(grant),
-            "shyware-vote-share-grant-v1\n6f1c0e4a-0000-4000-8000-000000000001\nvote_share\nall_votes\nalice\nbob\n2026-11-16T16:00:00Z")
+    /// The vote-share item's signer is the grant signer of the owner key, as the web derives it
+    /// (clients/grants grantSigner: ML-DSA-65 seed = SHA-512("shyware-grant-signer-v1\0" || owner key)[0:32]).
+    func testGrantSignerPublicKeyIsTheOwnerKeysGrantSigner() throws {
+        let owner = Data(repeating: 0x07, count: 32)
+        let hex = try GrantStore.signerPublicKeyHex(ownerKey: owner)
+        XCTAssertEqual(hex.count, 3904)
+        XCTAssertEqual(hex, TenantBallot.pubHex(try SealedVault.grantSigner(ownerKey: owner)))
     }
 
     func testADeviceSignatureVerifiesWithItsPublicKey() throws {

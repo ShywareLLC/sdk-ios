@@ -335,36 +335,22 @@ public actor VotingClient {
     //   GET  /polls/{poll_id}/tally
     //   GET  /polls/{poll_id}/votes
 
-    // MARK: - Vote-share grants (signed the way ballots are)
+    // MARK: - Vote shares (GrantStore; the enclave vouches for the item signer)
 
-    /// A grant letting `granteeUid` see this account's votes until withdrawn,
-    /// signed on this device. As with ballots, the device holds the key (in
-    /// the Keychain, never sent anywhere) and the enclave, after re-checking
-    /// the Didit session, vouches that the key is `grantorUid`'s. The returned
-    /// fields go to the reconciling authority, which checks both signatures.
-    public func signVoteShareGrant(grantorUid: String, granteeUid: String) async throws -> [String: Any] {
+    /// The enclave's statement that `signerPubHex` -- a grant store item's signer, derived from the
+    /// account's owner key (split key plus passkey part; GrantStore.signerPublicKeyHex) -- is
+    /// `userId`'s, after it re-checked this phone's Didit credential. It goes with the item
+    /// (GrantStore.publish(vouch:)); the server keeps it and checks it on every look. Nothing is
+    /// kept here: the vote-share key earlier builds stored in the Keychain is deleted.
+    public func vouchGrantSigner(userId: String, signerPubHex: String) async throws -> String {
         guard let enclaveClient else {
             throw ShywareError.invalidInput("This deployment has no attestation service configured")
         }
-        guard let device = deviceSecret(for: grantorUid) else {
+        guard let device = deviceSecret(for: userId) else {
             throw ShywareError.invalidInput("This device isn't enrolled; verify your identity on it first")
         }
-        let key = try voterKeyStore.keypair(forPollId: "vote-share-grants")
-        let pubHex = key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
-        let keyAttestation = try await enclaveClient.attestVoteShareKey(
-            userId: grantorUid, deviceId: device.deviceId, secretHex: device.secretHex, pubKeyHex: pubHex)
-        let grant: [String: Any] = [
-            "v": 1, "grant_id": UUID().uuidString.lowercased(), "purpose": "vote_share", "scope": "all_votes",
-            "grantor_uid": grantorUid, "grantee_uid": granteeUid,
-            "issued_at": ISO8601DateFormatter().string(from: Date()),
-        ]
-        let signature = try key.signature(for: Data(Self.voteShareGrantMessage(grant).utf8))
-        return [
-            "grant": grant,
-            "device_sig": signature.map { String(format: "%02x", $0) }.joined(),
-            "grantor_pub_key": pubHex,
-            "key_attestation_sig": keyAttestation,
-        ]
+        voterKeyStore.deleteKey(forPollId: KeychainVoterKeyStore.voteShareGrantAccount)
+        return try await enclaveClient.attestVoteShareKey(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex, pubKeyHex: signerPubHex)
     }
 
     /// After DiditConnect (tenant = the manifest's app id, account = `userId`) enrolls this phone:
@@ -478,14 +464,6 @@ public actor VotingClient {
                                                   pollId: try manifest.voteScope(pollId: pollId),
                                                   ledger: try manifest.ledgerTenant()?.ledger)
         return (a.signature, a.identityHash)
-    }
-
-    /// The bytes the device signs; must match the reconciling authority's
-    /// grantMessage exactly (newline-joined, no JSON).
-    static func voteShareGrantMessage(_ grant: [String: Any]) -> String {
-        ["shyware-vote-share-grant-v1", grant["grant_id"], grant["purpose"], grant["scope"],
-         grant["grantor_uid"], grant["grantee_uid"], grant["issued_at"]]
-            .map { "\($0 ?? "")" }.joined(separator: "\n")
     }
 
     public func getAllPolls() async throws -> [Poll] {

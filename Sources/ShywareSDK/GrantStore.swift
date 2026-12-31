@@ -55,21 +55,28 @@ public actor GrantStore {
         return mine
     }
 
+    /// The item signer's public key (hex), for a store that asks for a vouch (mountGrantStore vouchSigner).
+    public static func signerPublicKeyHex(ownerKey: Data) throws -> String { TenantBallot.pubHex(try SealedVault.grantSigner(ownerKey: ownerKey)) }
+
     /// Seals entry as the account's item, keeping the item (and so its grants) when one opens.
+    /// vouch: the config's proof that the signer is this account's, when the store asks for one.
     @discardableResult
-    public func publish(ownerKey: Data, entry: [String: Any]) async throws -> SealedVault.OwnItem {
+    public func publish(ownerKey: Data, entry: [String: Any], vouch: String? = nil) async throws -> SealedVault.OwnItem {
         let was: SealedVault.OwnItem?
         if let mine { was = mine } else { was = try await ownItem(ownerKey) }
         let it = was?.item ?? SealedVault.newItem()
-        _ = try await call("PUT", "/item", ["sealed": try SealedVault.sealItem(ownerKey: ownerKey, scope: scope, item: it, entry: entry)])
+        var body: [String: Any] = ["sealed": try SealedVault.sealItem(ownerKey: ownerKey, scope: scope, item: it, entry: entry)]
+        if let vouch { body["vouch"] = vouch }
+        _ = try await call("PUT", "/item", body)
         let own = SealedVault.OwnItem(item: it, entry: entry)
         mine = own
         return own
     }
 
-    /// The addresses this account may grant to.
-    public func grantees() async throws -> [Grantee] {
-        ((try await call("GET", "/keys"))["grantees"] as? [[String: Any]] ?? []).compactMap { g in
+    /// The addresses this account may grant to; `for` names one account, where the store allows it.
+    public func grantees(for account: String? = nil) async throws -> [Grantee] {
+        let path = account.map { "/keys?for=" + ($0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "") } ?? "/keys"
+        return ((try await call("GET", path))["grantees"] as? [[String: Any]] ?? []).compactMap { g in
             guard let a = g["address"] as? String, let k = g["kem_pub"] as? String else { return nil }
             return Grantee(address: a, kemPubHex: k, label: g["label"] as? String)
         }
