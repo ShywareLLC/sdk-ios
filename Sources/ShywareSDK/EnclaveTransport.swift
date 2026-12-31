@@ -30,6 +30,22 @@ public enum EnclaveTransport {
         return ObliviousHTTP.preferredConfig(list.compactMap { Data(hexString: $0) }) ?? Data()
     }
 
+    /// The enclave as a (path, JSON body) -> (status, JSON) call, sealed to gateBase's pins
+    /// (the shared enclave's by default); a host with no pins is reached as it is (tests).
+    public static func enclave(gateBase: String, configsHex: [String]? = nil, session: URLSession = .shared) -> NotesClient.Enclave {
+        let gate = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
+        let config = config(gateBase: gateBase, configsHex: configsHex)
+        return { path, body in
+            guard let url = URL(string: gate + path) else { throw EnclaveAttestationError.invalidURL }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, response) = try await send(req, gateBase: gate, config: config, session: session)
+            return ((response as? HTTPURLResponse)?.statusCode ?? 0, (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])
+        }
+    }
+
     /// Sends request, sealed to config through gateBase's /ohttp when config is set.
     static func send(_ request: URLRequest, gateBase: String, config: Data?, session: URLSession) async throws -> (Data, URLResponse) {
         guard let config else { return try await session.data(for: request) }

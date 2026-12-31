@@ -60,18 +60,7 @@ public actor SealedVault {
         self.root = (apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase) + "/api"
         self.idToken = idToken
         self.enclave = TenantEnrollmentClient(gateBase: gateBase, session: session, ohttpKeyConfigsHex: ohttpKeyConfigsHex)
-        // Sealed to the pins (the shared enclave's by default); a host with no pins as it is (tests).
-        let gate = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
-        let config = EnclaveTransport.config(gateBase: gateBase, configsHex: ohttpKeyConfigsHex)
-        self.sealedEnclave = { path, body in
-            guard let url = URL(string: gate + path) else { throw EnclaveAttestationError.invalidURL }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, response) = try await EnclaveTransport.send(req, gateBase: gate, config: config, session: session)
-            return ((response as? HTTPURLResponse)?.statusCode ?? 0, (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])
-        }
+        self.sealedEnclave = EnclaveTransport.enclave(gateBase: gateBase, configsHex: ohttpKeyConfigsHex, session: session)
         self.submitter = try TwoListSubmitter(ledgerBase: root + "/ledger", core: "store", session: session)
         self.session = session
         self.publishTries = publishTries
@@ -451,6 +440,24 @@ public actor SealedVault {
             throw SealedVaultError(status: 0, code: "not_openable", message: "This grant was not sealed to this key")
         }
         return key
+    }
+    /// web grants.directoryMessage: what a grantee's directory owner key signs to publish its key.
+    public static func directoryMessage(scope: String, kemPubHex: String, ownerPubHex: String, timestamp: Int64) -> Data {
+        digest("shyware-grant-directory-v1\0\(scope)\0\(kemPubHex)\0\(ownerPubHex)\0\(timestamp)")
+    }
+    /// A grantee's directory keys from its own key (web sealedVault recipientKeys): the ML-KEM-768
+    /// key grants are sealed to, the ML-DSA-65 key that signs directory and access requests, and
+    /// the address (sha256 of the KEM public key).
+    public struct RecipientKeys: @unchecked Sendable {
+        public let kem: MailKeys
+        public let owner: VoterKey
+        public var ownerPubHex: String { owner.publicKeyHex }
+        public var address: String { SealedVault.addressOf(kemPubHex: kem.kemPubHex) }
+    }
+    public static func recipientKeys(sealKey: Data) throws -> RecipientKeys {
+        let kemSeed = Data(SHA512.hash(data: Data("shyware-store-recipient-kem-v1\0".utf8) + sealKey))
+        let ownerSeed = Data(SHA512.hash(data: Data("shyware-store-recipient-owner-v1\0".utf8) + sealKey)).prefix(32)
+        return RecipientKeys(kem: try MailKeys(seed: kemSeed), owner: try VoterKey(rawRepresentation: Data(ownerSeed)))
     }
     public static func revokeMessage(scope: String, grantId: String, timestamp: Int64) -> Data { digest("shyware-grant-revoke-v1\0\(scope)\0\(grantId)\0\(timestamp)") }
     public static func accessMessage(scope: String, address: String, timestamp: Int64) -> Data { digest("shyware-grant-access-v1\0\(scope)\0\(address)\0\(timestamp)") }
