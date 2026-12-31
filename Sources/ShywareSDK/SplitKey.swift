@@ -61,21 +61,23 @@ public enum SplitKey {
     }
 
     /// The key for scope, its RA half fetched from raHalfURL (a consumer's mountWireHalfRoute,
-    /// no sign-in), as web splitKeyFor.
+    /// no sign-in), as web splitKeyFor; with factor, the owner key (split key + passkey part).
     public static func keyFor(enclave: NotesClient.Enclave, raHalfURL: URL, ledger: String, tenant: String, scope: String,
-                              proof: [String: Any], label: String = storeSealLabel, session: URLSession = .shared) async throws -> Data {
-        let halves = try await fetchHalves(enclave: enclave, ledger: ledger, tenant: tenant, scope: scope, proof: proof) { ticket in
-            var req = URLRequest(url: raHalfURL)
+                              proof: [String: Any], label: String = storeSealLabel, factor: PasskeyFactor? = nil,
+                              session: URLSession = .shared) async throws -> Data {
+        try await ownerKeys(enclave: enclave, raHalfURL: raHalfURL.absoluteString, ledger: ledger, tenant: tenant, scope: scope, proof: proof,
+                            label: label, factor: factor) { url, body in
+            guard let u = URL(string: url) else { throw Notes.Refusal(message: "bad RA URL") }
+            var req = URLRequest(url: u)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: ["ticket": ticket])
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
             let (data, response) = try await session.data(for: req)
             let out = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else { throw Notes.Refusal(message: out["error"] as? String ?? "RA HTTP \(status)") }
             return out
-        }
-        return try key(label: label, halves)
+        }.key
     }
 
     /// A Didit tenant's proof for one split-key request: this device's credential over a fresh
