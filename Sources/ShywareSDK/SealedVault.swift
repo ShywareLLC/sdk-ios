@@ -79,10 +79,25 @@ public actor SealedVault {
 
     /// The account's vault, or nil when it has saved nothing yet.
     public func load() async throws -> [String: Any]? {
-        guard try await takeOver() != nil else { return nil }
+        recipientNotice = nil
+        guard let commitment = try await takeOver() else { return nil }
         let v = try await opened(try await call("open", try await signed("open")))
-        if resealed, let v { resealed = false; try await save(v) } // now under the owner factor
+        if resealed, let v { resealed = false; try await save(v); return v } // now under the owner factor (and granted)
+        if recipient, v != nil, item != nil { recipientNotice = await regrant(commitment) }
         return v
+    }
+
+    /// Recipient class, after load() (web recipientNotice): nil when the recipient's grant was already current.
+    public enum RecipientNotice: String, Sendable {
+        /// The recipient changed its key since the last save; this load granted the entry to the new key.
+        case reshared
+        /// That grant couldn't be made: the recipient can't read the entry until the account saves it again.
+        case saveAgain = "save_again"
+    }
+    public private(set) var recipientNotice: RecipientNotice?
+
+    private func regrant(_ commitment: String) async -> RecipientNotice? {
+        do { return try await grantRecipient(commitment) ? nil : .reshared } catch { return .saveAgain }
     }
 
     /// Adds another passkey (another ecosystem's) for this account's owner factor; its credential id.
@@ -212,11 +227,12 @@ public actor SealedVault {
         return try Self.sealItem(ownerKey: try await keyOf(), scope: scope, item: it, entry: vault)
     }
 
-    /// Grants the recipient this thread (the server keeps one live grant per item and grantee).
-    private func grantRecipient(_ commitment: String) async throws {
-        guard let it = item else { return }
+    /// Grants the recipient this thread (the server keeps one live grant per item and grantee); true when it already had one.
+    @discardableResult
+    private func grantRecipient(_ commitment: String) async throws -> Bool {
+        guard let it = item else { return true }
         let grant = try Self.makeGrant(ownerKey: try await keyOf(), scope: scope, item: it, granteeKemPubHex: try await recipientKem(), purpose: "recipient")
-        _ = try await call("grants", ["grant": grant, "content_commitment": commitment])
+        return (try await call("grants", ["grant": grant, "content_commitment": commitment]))["already"] as? Bool == true
     }
 
     private func token() async throws -> String {
