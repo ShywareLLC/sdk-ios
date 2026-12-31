@@ -7,6 +7,7 @@
 //   2. The RA (its server's /wire-half, no sign-in) checks the ticket and returns its half sealed
 //      to that one-time key.
 //   3. key = sha256(label || enclave half || RA half).
+//   4. With a passkey factor (OwnerFactor): owner key = sha256("shyware-owner-key-v1\0" || key || F).
 //
 // Scopes: "<tenant>/notes/wire" (a person's wire key, NotesClient) and
 // "<tenant>/store/<bucket>/seal" (a store's default sealer, SealedVault).
@@ -19,7 +20,37 @@ public enum SplitKey {
 
     public static func storeSealScope(tenant: String, bucket: String) -> String { "\(tenant)/store/\(bucket)/seal" }
 
-    public struct Halves: Sendable { public let enclaveHalfHex: String; public let raHalfHex: String }
+    public struct Halves: @unchecked Sendable {
+        public let enclaveHalfHex: String
+        public let raHalfHex: String
+        /// The enclave's ticket (it names the person's pseudonym) and the owner-factor wraps the RA keeps.
+        public let ticket: [String: Any]
+        public let factorWraps: [OwnerFactor.Wrap]
+        public init(enclaveHalfHex: String, raHalfHex: String, ticket: [String: Any] = [:], factorWraps: [OwnerFactor.Wrap] = []) {
+            self.enclaveHalfHex = enclaveHalfHex; self.raHalfHex = raHalfHex; self.ticket = ticket; self.factorWraps = factorWraps
+        }
+    }
+
+    /// The owner key and the split key it extends (web ownerKeysFor).
+    public struct OwnerKeys: Sendable { public let key: Data; public let splitKey: Data }
+
+    /// The owner key for scope: the split key, plus the passkey factor when factor is given. post sends
+    /// a JSON body to the RA (raHalfURL for the half, raHalfURL + "/factor" to add a wrap).
+    public static func ownerKeys(enclave: NotesClient.Enclave, raHalfURL: String, ledger: String, tenant: String, scope: String,
+                                 proof: [String: Any], label: String = storeSealLabel, factor: PasskeyFactor?,
+                                 post: @escaping @Sendable (String, [String: Any]) async throws -> [String: Any]) async throws -> OwnerKeys {
+        let halves = try await fetchHalves(enclave: enclave, ledger: ledger, tenant: tenant, scope: scope, proof: proof) { ticket in
+            try await post(raHalfURL, ["ticket": ticket])
+        }
+        let split = try key(label: label, halves)
+        guard let factor else { return OwnerKeys(key: split, splitKey: split) }
+        let ticketJSON = try JSONSerialization.data(withJSONObject: halves.ticket)
+        let f = try await factor.unlock(tenant: tenant, person: halves.ticket["person"] as? String ?? "", wraps: halves.factorWraps) { w in
+            let ticket = (try JSONSerialization.jsonObject(with: ticketJSON)) as? [String: Any] ?? [:]
+            _ = try await post(raHalfURL + "/factor", ["ticket": ticket, "cred": w.cred, "wrap": w.wrap])
+        }
+        return OwnerKeys(key: try OwnerFactor.ownerKey(splitKey: split, factor: f), splitKey: split)
+    }
 
     /// sha256(label || enclave half || RA half).
     public static func key(label: String, _ h: Halves) throws -> Data {
@@ -72,6 +103,8 @@ public enum SplitKey {
               ticket["tenant"] as? String == tenant, ticket["kem_pub"] as? String == kemPub, let person = ticket["person"] as? String,
               Data(hexString: person)?.count == 32
         else { throw Notes.Refusal(message: "unexpected split key response") }
-        return Halves(enclaveHalfHex: half, raHalfHex: try Notes.openRaHalf(try await raHalf(ticket), oneTimeSeed: seed, tenant: tenant, person: person))
+        let sealed = try await raHalf(ticket)
+        return Halves(enclaveHalfHex: half, raHalfHex: try Notes.openRaHalf(sealed, oneTimeSeed: seed, tenant: tenant, person: person),
+                      ticket: ticket, factorWraps: OwnerFactor.wraps(in: sealed))
     }
 }

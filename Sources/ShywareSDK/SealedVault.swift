@@ -11,6 +11,11 @@
 // neither alone reads a vault; the server keeps the ciphertext and the entry names its commitment.
 // The ledger sees a commitment, never the vault, the account or the key's owner.
 //
+// factor (PasskeyFactor.platform(rpId: <the site's apex>)) adds the owner factor, as on the web: the
+// key becomes sha256(label || split key || F), F wrapped per passkey at the RA, so an enclave and an
+// RA together still can't read the vault. A vault sealed before the factor opens with the split key
+// once and is re-sealed with the factor.
+//
 //   let vault = SealedVault(tenant: "shybrowser-demo", bucket: "vault-1", domain: "browser",
 //                           apiBase: "https://search.theoretical.click", idToken: { try await auth.idToken() })
 //   try await vault.load()   -> the vault, or nil (nothing saved yet)
@@ -39,6 +44,9 @@ public actor SealedVault {
     private let enclave: TenantEnrollmentClient
     private let sealedEnclave: NotesClient.Enclave
     private var sealKey: Data?
+    private var splitOnly: Data?
+    private var resealed = false
+    private let factor: PasskeyFactor?
     private let submitter: TwoListSubmitter
     private let session: URLSession
     private let publishTries: Int
@@ -54,7 +62,7 @@ public actor SealedVault {
                 idToken: @escaping @Sendable () async throws -> String?,
                 items: String = "vault", gateBase: String = "https://attest.thumbprint.us:8443", ledger: String = "community",
                 session: URLSession = .shared, publishTries: Int = 20, waitSeconds: Double = 1.5,
-                ohttpKeyConfigsHex: [String]? = nil, recipient: Bool = false) throws {
+                ohttpKeyConfigsHex: [String]? = nil, recipient: Bool = false, factor: PasskeyFactor? = nil) throws {
         self.tenant = tenant; self.bucket = bucket; self.domain = domain; self.items = items; self.ledger = ledger
         self.scope = "\(tenant)/store/\(bucket)"
         self.root = (apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase) + "/api"
@@ -66,12 +74,23 @@ public actor SealedVault {
         self.publishTries = publishTries
         self.waitNanos = UInt64(waitSeconds * 1_000_000_000)
         self.recipient = recipient
+        self.factor = factor
     }
 
     /// The account's vault, or nil when it has saved nothing yet.
     public func load() async throws -> [String: Any]? {
         guard try await takeOver() != nil else { return nil }
-        return try await opened(try await call("open", try await signed("open")))
+        let v = try await opened(try await call("open", try await signed("open")))
+        if resealed, let v { resealed = false; try await save(v) } // now under the owner factor
+        return v
+    }
+
+    /// Adds another passkey (another ecosystem's) for this account's owner factor; its credential id.
+    @discardableResult
+    public func addPasskey() async throws -> String {
+        guard let factor else { throw SealedVaultError(status: 0, code: nil, message: "This vault has no owner factor") }
+        _ = try await keyOf() // unlocks, with a fresh ticket for the new wrap
+        return try await factor.addPasskey()
     }
 
     /// The vault this run's key owns now, without taking anything over (nil: this key holds no entry).
@@ -142,27 +161,37 @@ public actor SealedVault {
     }
 
     /// Forgets this run's key (sign-out).
-    public func forget() { device = nil; owns = false; sealKey = nil; item = nil }
+    public func forget() async { device = nil; owns = false; sealKey = nil; splitOnly = nil; item = nil; await factor?.forget() }
 
     // MARK: - internals
 
-    /// The account's seal key from the enclave's half and the RA's.
+    /// The account's seal key from the enclave's half and the RA's (and the owner factor, when set).
     private func keyOf() async throws -> Data {
         if let sealKey { return sealKey }
-        let root = self.root
-        let halves = try await SplitKey.fetchHalves(enclave: sealedEnclave, ledger: ledger, tenant: tenant,
-                                                    scope: SplitKey.storeSealScope(tenant: tenant, bucket: bucket), proof: ["id_token": try await token()]) { ticket in
-            try await self.post(root + "/ledger/wire-half", ["ticket": ticket])
-        }
-        let k = try SplitKey.key(label: SplitKey.storeSealLabel, halves)
-        sealKey = k
-        return k
+        let session = self.session
+        let k = try await SplitKey.ownerKeys(enclave: sealedEnclave, raHalfURL: root + "/ledger/wire-half", ledger: ledger, tenant: tenant,
+                                             scope: SplitKey.storeSealScope(tenant: tenant, bucket: bucket), proof: ["id_token": try await token()],
+                                             factor: factor) { url, body in try await Self.post(session, url, body) }
+        sealKey = k.key
+        splitOnly = k.key == k.splitKey ? nil : k.splitKey
+        return k.key
     }
 
     private func opened(_ out: [String: Any]) async throws -> [String: Any]? {
         guard let sealed = out["sealed"] as? String, !sealed.isEmpty else { return nil }
-        guard recipient else { return try Self.openVault(key: try await keyOf(), scope: scope, sealed: sealed) }
-        let own = try Self.openOwnItem(ownerKey: try await keyOf(), scope: scope, sealed: sealed)
+        let key = try await keyOf()
+        do { return try openWith(key, sealed) } catch let e as SealedVaultError where e.code == "not_openable" {
+            // Sealed before the owner factor: opens with the split key alone, and the next save re-seals it.
+            guard let splitOnly else { throw e }
+            let v = try openWith(splitOnly, sealed)
+            resealed = true
+            return v
+        }
+    }
+
+    private func openWith(_ key: Data, _ sealed: String) throws -> [String: Any] {
+        guard recipient else { return try Self.openVault(key: key, scope: scope, sealed: sealed) }
+        let own = try Self.openOwnItem(ownerKey: key, scope: scope, sealed: sealed)
         item = own.item
         return own.entry
     }
@@ -277,21 +306,23 @@ public actor SealedVault {
 
     private func call(_ path: String, _ body: [String: Any]) async throws -> [String: Any] { try await post("\(root)/\(items)/\(path)", body) }
 
-    private func post(_ url: String, _ body: [String: Any]) async throws -> [String: Any] {
+    private func post(_ url: String, _ body: [String: Any]) async throws -> [String: Any] { try await Self.post(session, url, body) }
+
+    private static func post(_ session: URLSession, _ url: String, _ body: [String: Any]) async throws -> [String: Any] {
         guard let u = URL(string: url) else { throw EnclaveAttestationError.invalidURL }
         var req = URLRequest(url: u)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        return try await send(req)
+        return try await send(session, req)
     }
 
     private func get(_ url: String) async throws -> [String: Any] {
         guard let u = URL(string: url) else { throw EnclaveAttestationError.invalidURL }
-        return try await send(URLRequest(url: u))
+        return try await Self.send(session, URLRequest(url: u))
     }
 
-    private func send(_ req: URLRequest) async throws -> [String: Any] {
+    private static func send(_ session: URLSession, _ req: URLRequest) async throws -> [String: Any] {
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let out = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
