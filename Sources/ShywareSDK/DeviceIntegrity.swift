@@ -148,36 +148,41 @@ extension AppAttestProvider {
                                                       relay: thumbprintRelay(relay, idToken: idToken, session: session))
     }
 
-    /// Starts reinstating this phone's suspended key: Thumbprint's identity check, a fresh Didit scan
-    /// matched against the account's enrollment portrait (relay POST /attest/reinstate/start). Open the
-    /// returned URL, then call `completeDeviceReinstate`.
+    /// Starts reinstating the account's suspended devices: Thumbprint's identity check, a fresh
+    /// Didit scan matched against the account's enrollment portrait (relay POST /attest/reinstate/start).
+    /// Open the returned URL, then call `completeDeviceReinstate`.
     public func startDeviceReinstate(enrollmentSessionId: String, relay: URL, idToken: String,
-                                 session: URLSession = .shared) async throws -> VoteRecoverySession {
-        let data = try await assertedJSON("/attest/reinstate/start", ["enrollment_session_id": enrollmentSessionId],
+                                     session: URLSession = .shared) async throws -> VoteRecoverySession {
+        let data = try await signedInJSON("/attest/reinstate/start", ["enrollment_session_id": enrollmentSessionId],
                                           relay: thumbprintRelay(relay, idToken: idToken, session: session))
         return try JSONDecoder().decode(VoteRecoverySession.self, from: data)
     }
 
-    /// Finishes the reinstatement once the scan is done: the enclave's approval (/attest/reinstate/approve),
-    /// Thumbprint's RA co-sign (/ra/device-reinstate), then the reinstatement on both signatures
-    /// (DeviceMemory.reinstate, the same two-party reinstatement as every tenant). Returns true when reinstated.
+    /// Finishes the reinstatement once the scan is done, on Thumbprint's member registry: the gate
+    /// signs the reinstatement of `reinstate` (this phone: VotingClient.membershipCommitment), or of
+    /// every suspended device of the person's but `keep` (/attest/reinstate/approve); Thumbprint's RA
+    /// co-signs it once (/ra/membership-reinstate); the phone posts tx 19 (/membership/tx).
     @discardableResult
-    public func completeDeviceReinstate(sessionId: String, enrollmentSessionId: String, relay: URL, idToken: String,
-                                    session: URLSession = .shared) async throws -> Bool {
-        let r = thumbprintRelay(relay, idToken: idToken, session: session)
-        let data = try await assertedJSON("/attest/reinstate/approve", ["session_id": sessionId, "enrollment_session_id": enrollmentSessionId], relay: r)
-        guard let approval = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["approval"] as? [String: Any] else {
-            throw ShywareError.apiError("The relay gave no approval for this phone.")
+    public func completeDeviceReinstate(sessionId: String, enrollmentSessionId: String, reinstate: [String]? = nil, keep: [String]? = nil,
+                                        relay: URL, idToken: String, session: URLSession = .shared) async throws -> DeviceSuspension.Result {
+        guard (reinstate == nil) != (keep == nil) else { throw ShywareError.invalidInput("Name the devices to reinstate, or the ones to keep") }
+        var body: [String: Any] = ["session_id": sessionId, "enrollment_session_id": enrollmentSessionId]
+        body[reinstate != nil ? "reinstate" : "keep"] = reinstate ?? keep
+        let data = try await signedInJSON("/attest/reinstate/approve", body, relay: thumbprintRelay(relay, idToken: idToken, session: session))
+        guard let gate = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ShywareError.apiError("The relay gave no reinstatement for this phone.")
         }
-        return try await DeviceMemory.reinstate(approval: approval, keyId: try await attestKey(), raPath: "/ra/device-reinstate",
-                                            assertion: DeviceMemory.assertion(self), relay: r)
+        let root = relay.absoluteString.hasSuffix("/") ? String(relay.absoluteString.dropLast()) : relay.absoluteString
+        guard let raURL = URL(string: root + "/ra/membership-reinstate"), let txURL = URL(string: root + "/membership/tx") else {
+            throw ShywareError.invalidInput("Invalid relay URL")
+        }
+        return try await DeviceSuspension.finish(gate: gate, raURL: raURL, txURL: txURL, session: session)
     }
 
-    private func assertedJSON(_ path: String, _ body: [String: String], relay: DeviceMemory.Relay) async throws -> Data {
-        try await attestKey()
-        let bytes = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
-        let (status, out) = try await relay(path, bytes, DeviceMemory.asserted(try await DeviceMemory.assertion(self)(bytes)))
+    private func signedInJSON(_ path: String, _ body: [String: Any], relay: DeviceMemory.Relay) async throws -> Data {
+        let (status, out) = try await relay(path, try JSONSerialization.data(withJSONObject: body, options: .sortedKeys), [:])
         guard (200..<300).contains(status) else {
+            if status == 404, out["code"] as? String == "not_suspended" { throw DeviceSuspension.NotOwner() }
             throw ShywareError.apiError(out["error"] as? String ?? "The relay refused this request (\(status)).")
         }
         return try JSONSerialization.data(withJSONObject: out)

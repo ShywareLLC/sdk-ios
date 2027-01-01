@@ -4,11 +4,6 @@ import XCTest
 final class DeviceMemoryTests: XCTestCase {
     actor Log { var calls: [(String, Data, [String: String])] = []; func add(_ c: (String, Data, [String: String])) { calls.append(c) } }
 
-    static func approval(_ keyId: String, tenant: String = "keybox") -> [String: Any] {
-        ["contract": "shyware-device-reinstate-v1", "ledger": "community", "tenant": tenant, "key_id": keyId,
-         "person": String(repeating: "ab", count: 32), "expires_at": 1_800_000_120, "sig": "E"]
-    }
-
     func testTheKeyTokenIsAskedUnderAnAssertionOverItsExactBytes() async throws {
         let log = Log()
         let relay: DeviceMemory.Relay = { path, body, headers in
@@ -20,21 +15,6 @@ final class DeviceMemoryTests: XCTestCase {
         let calls = await log.calls
         XCTAssertEqual(calls.map(\.0), ["/attest/key-token"])
         XCTAssertEqual(calls[0].2["X-Attest-Token"], "tok:{}")
-    }
-
-    func testThumbprintsClearUsesTheSameTwoPartyStepsWithItsRelayRA() async throws {
-        let log = Log()
-        let relay: DeviceMemory.Relay = { p, b, h in await log.add((p, b, h)); return p == "/ra/device-reinstate" ? (200, ["ra_sig": "R"]) : (200, ["reinstated": true]) }
-        let ok = try await DeviceMemory.reinstate(approval: Self.approval("k-thumb-0123456789", tenant: "thumbprint"), keyId: "k-thumb-0123456789",
-                                              raPath: "/ra/device-reinstate", assertion: { _ in "a" }, relay: relay)
-        XCTAssertTrue(ok)
-        let paths = await log.calls.map(\.0)
-        XCTAssertEqual(paths, ["/ra/device-reinstate", "/attest/reinstate"])
-        do {
-            _ = try await DeviceMemory.reinstate(approval: Self.approval("other-key-0123456"), keyId: "k-thumb-0123456789",
-                                             raPath: "/ra/device-reinstate", assertion: { _ in "a" }, relay: relay)
-            XCTFail("an approval for another key must not be sent")
-        } catch is TwoListRefusal {}
     }
 
     func testIntegrityReportIsSentAsTheAssertedBytes() async throws {

@@ -302,18 +302,19 @@ same build don't share. A suspended key's votes count write-only and its claims
 are ignored. A hooked app can lie in this report: it catches tweaks that don't
 hide. The relay's memory of each key (assertion counter, accounts per key) and a
 Didit scan cover the rest. Simulator and debug builds send no signals or hash.
-On Thumbprint's relay, a suspended phone reinstates its own key with a fresh Didit
-scan matched to the account's enrollment portrait: `startDeviceReinstate(enrollmentSessionId:relay:idToken:)`,
-open the returned URL, then `completeDeviceReinstate(sessionId:...)`. The reinstated key
-is then exempt from the tripwire; normal phones never scan to read.
-
-On community tenants a suspension is the member registry's, whoever triggered it.
-After its leaf lands, the phone binds its App Attest key to that leaf at the enclave
-(`DeviceMemory.bindTenant`: the relay's signed key token from `POST /attest/key-token`,
-the leaf and the identity proof, over Oblivious HTTP, so the relay never sees the
-leaf next to the key). A tripped bound key suspends the leaf on chain (tx 17, signed
-by the enclave, broadcast by the relay); an unbound key stays write-only at the
-relay. `DeviceSuspension.suspend` is the person's own suspension, and
-`DeviceSuspension.reinstate` the one way back for both (tx 19): the enclave signs
-after the identity check (a fresh Didit scan on Didit tenants), the tenant RA
-co-signs once, the server forwards it. `NotesWallet.resumeThisDevice` reinstates.
+A suspension is the member registry's, whoever triggered it, on Thumbprint's chain
+and on every community tenant. After its leaf lands, the phone binds its App Attest key
+to that leaf at the enclave (`DeviceMemory.bind`: the relay's signed key token from
+`POST /attest/key-token`, the leaf and the identity proof, over Oblivious HTTP, so the
+relay never sees the leaf next to the key; `VotingClient.bindThisDevice` on Thumbprint,
+`DeviceMemory.bindTenant` on tenants). A tripped bound key suspends the leaf on chain
+(tx 17, signed by the enclave, broadcast by the relay); an unbound key stays write-only
+at the relay. `DeviceSuspension.suspend` (Thumbprint: `VotingClient.suspendDevices`) is
+the person's own suspension, and reinstatement the one way back for both (tx 19): the
+enclave signs after the identity check, the config's RA co-signs once, and the tx is
+posted (`DeviceSuspension.finish`). On Thumbprint the identity check is a fresh Didit scan
+matched to the account's enrollment portrait: `startDeviceReinstate(enrollmentSessionId:relay:idToken:)`,
+open the returned URL, then `completeDeviceReinstate(sessionId:enrollmentSessionId:reinstate:...)`
+naming this phone's leaf (`VotingClient.membershipCommitment`); Thumbprint's relay is its RA.
+On tenants, `DeviceSuspension.reinstate` (a fresh Didit scan on Didit tenants);
+`NotesWallet.resumeThisDevice` reinstates. Normal phones never scan to read.

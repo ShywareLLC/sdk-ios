@@ -70,10 +70,16 @@ public enum DeviceSuspension {
         let (status, gate) = try await enclave("/membership/reinstate", try request(ledger: ledger, tenant: tenant, suspend: reinstate, keep: keep, proof: proof, verb: "reinstate"))
         if status == 404 { throw NotOwner() }
         if status == 428 { throw FreshScanRequired() }
-        guard (200..<300).contains(status), let r = gate["reinstatement"] as? [String: Any], let leaves = r["commitments"] as? [String],
-              let signature = gate["signature"] as? String
+        guard (200..<300).contains(status) else { throw Refusal(message: gate["error"] as? String ?? "the enclave refused the reinstatement") }
+        return try await finish(gate: gate, raURL: raURL, txURL: txURL, session: session)
+    }
+
+    /// Steps 2 and 3, the same for every config: the RA co-signs the gate's reinstatement once
+    /// (raURL), then the device posts tx 19 (txURL). gate: {reinstatement, signature}.
+    public static func finish(gate: [String: Any], raURL: URL, txURL: URL, session: URLSession = .shared) async throws -> Result {
+        guard let r = gate["reinstatement"] as? [String: Any], let leaves = r["commitments"] as? [String], let signature = gate["signature"] as? String
         else { throw Refusal(message: gate["error"] as? String ?? "the enclave refused the reinstatement") }
-        let ra = try await post(gate, to: raURL, session: session, what: "reinstatement")
+        let ra = try await post(["reinstatement": r, "signature": signature], to: raURL, session: session, what: "reinstatement")
         guard let raSig = ra["reconciliation_signature"] as? String else { throw Refusal(message: ra["error"] as? String ?? "the reconciling authority refused") }
         let o = try await post(["type": 19, "data": ["reinstatement": r, "reconciliation_signature": raSig], "signature": signature], to: txURL, session: session, what: "reinstatement")
         return Result(suspended: leaves, height: (o["height"] as? String) ?? (o["height"] as? NSNumber)?.stringValue)

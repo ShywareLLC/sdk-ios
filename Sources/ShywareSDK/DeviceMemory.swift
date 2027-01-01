@@ -8,17 +8,14 @@
 // relay's signed key token, the leaf and the identity proof, over Oblivious HTTP, so the relay
 // never sees the leaf next to the key). A tripped bound key suspends the leaf on chain (tx 17),
 // and only the registry's reinstatement puts it back (DeviceSuspension.reinstate, tx 19: the
-// enclave after the identity check plus the tenant RA). Thumbprint's relay still reinstates its
-// own keys with two signatures over one approval (reinstate below) until its chain moves too.
+// enclave after the identity check plus the config's RA). Thumbprint's relay works the same way
+// on its own chain's registry (VotingClient.bindThisDevice, AppAttestProvider.completeDeviceReinstate).
 //
 // Nothing here is kept on the phone beyond the App Attest key id, which is re-issuable.
 
 import Foundation
 
 public enum DeviceMemory {
-    /// Thumbprint's relay's per-key reinstatement (community tenants reinstate on the registry).
-    public static let reinstateContract = "shyware-device-reinstate-v1"
-
     /// The App Attest key for one tenant's relay, registered at <ledgerBase>/attest/register.
     public static func provider(ledgerBase: String, session: URLSession = .shared) -> AppAttestProvider {
         let root = ledgerBase.hasSuffix("/") ? String(ledgerBase.dropLast()) : ledgerBase
@@ -78,23 +75,6 @@ public enum DeviceMemory {
         return out["suspended"] as? Bool ?? false
     }
 
-    /// Steps 2 and 3, the same for every config: the RA co-signs the enclave's approval (raPath on the
-    /// relay), then the relay reinstates the key on both. Returns true when the relay reinstated it.
-    @discardableResult
-    public static func reinstate(approval: [String: Any], keyId: String, raPath: String,
-                             assertion: Assertion, relay: Relay) async throws -> Bool {
-        guard approval["contract"] as? String == reinstateContract, approval["key_id"] as? String == keyId, approval["sig"] is String
-        else { throw TwoListRefusal(status: 502, body: ["error": "Not a device reinstatement approval for this key"]) }
-        let (raCode, cosigned) = try await relay(raPath, try JSONSerialization.data(withJSONObject: ["approval": approval]), [:])
-        guard (200..<300).contains(raCode), let raSig = cosigned["ra_sig"] as? String else { throw TwoListRefusal(status: raCode, body: cosigned) }
-        var body: [String: Any] = ["approval": approval, "ra_sig": raSig]
-        if let token = await DeviceIntegrity.deviceCheckToken() { body["device_token"] = token }
-        let bytes = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
-        let (status, out) = try await relay("/attest/reinstate", bytes, asserted(try await assertion(bytes)))
-        guard (200..<300).contains(status) else { throw TwoListRefusal(status: status, body: out) }
-        return out["reinstated"] as? Bool ?? true
-    }
-
     /// The relay's signed key token for this phone's App Attest key (POST /attest/key-token under
     /// an assertion over its bytes): what the enclave's /membership/bind takes as proof of the key.
     public static func keyToken(assertion: Assertion, relay: Relay) async throws -> [String: String] {
@@ -105,19 +85,26 @@ public enum DeviceMemory {
         return ["key_token": token, "key_token_sig": sig]
     }
 
-    /// Binds this phone's key for a community tenant's relay to its registry leaf (commitment) at
-    /// the enclave. proof: the tenant's identity source for "<tenant>/membership/registry" (an
-    /// id_token on sign-in tenants, TenantEnrollment.deviceProof plus voter_pub_key on Didit
-    /// tenants); enclave: NotesClient.sealedEnclave (Oblivious HTTP). One binding per key.
-    public static func bindTenant(provider: AppAttestProvider, ledgerBase: String, ledger: String, tenant: String, commitment: String,
-                                  proof: [String: Any], enclave: NotesClient.Enclave, session: URLSession = .shared) async throws {
+    /// Binds this phone's key for a relay to its registry leaf (commitment) at the enclave. proof:
+    /// the config's identity source for the registry (an id_token on sign-in tenants,
+    /// TenantEnrollment.deviceProof plus voter_pub_key on Didit tenants and Thumbprint); enclave:
+    /// Oblivious HTTP (EnclaveTransport.enclave). One binding per key.
+    public static func bind(provider: AppAttestProvider, relay: Relay, ledger: String, tenant: String, commitment: String,
+                            proof: [String: Any], enclave: NotesClient.Enclave) async throws {
         try await provider.attestKey()
-        let token = try await keyToken(assertion: assertion(provider), relay: relay(base: ledgerBase, session: session))
+        let token = try await keyToken(assertion: assertion(provider), relay: relay)
         var body = proof
         body["ledger"] = ledger; body["tenant"] = tenant; body["commitment"] = commitment
         for (k, v) in token { body[k] = v }
         let (code, out) = try await enclave("/membership/bind", body)
         guard (200..<300).contains(code), out["bound"] as? Bool == true else { throw TwoListRefusal(status: code, body: out) }
+    }
+
+    /// bind, for a community tenant's relay at ledgerBase.
+    public static func bindTenant(provider: AppAttestProvider, ledgerBase: String, ledger: String, tenant: String, commitment: String,
+                                  proof: [String: Any], enclave: NotesClient.Enclave, session: URLSession = .shared) async throws {
+        try await bind(provider: provider, relay: relay(base: ledgerBase, session: session), ledger: ledger, tenant: tenant,
+                       commitment: commitment, proof: proof, enclave: enclave)
     }
 
     /// A community tenant's tripwire report with this phone's key for that relay.

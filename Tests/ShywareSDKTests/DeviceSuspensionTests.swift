@@ -1,6 +1,28 @@
 import XCTest
 @testable import ShywareSDK
 
+private final class RegistryStub: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var sent: [(path: String, body: Data)] = []
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        var data = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open(); defer { stream.close() }
+            var buf = [UInt8](repeating: 0, count: 65536)
+            while stream.hasBytesAvailable { let n = stream.read(&buf, maxLength: buf.count); if n <= 0 { break }; data.append(buf, count: n) }
+        }
+        let path = request.url!.path
+        Self.sent.append((path, data))
+        let text = path == "/ra/membership-reinstate" ? #"{"reconciliation_signature":"R"}"# : #"{"committed":true}"#
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(text.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 final class DeviceSuspensionTests: XCTestCase {
     let leaf = String(repeating: "ab", count: 32)
 
@@ -49,5 +71,22 @@ final class DeviceSuspensionTests: XCTestCase {
         let parsed = try JSONSerialization.jsonObject(with: Data(signed.utf8))
         let again = try JSONSerialization.data(withJSONObject: parsed, options: [.sortedKeys, .withoutEscapingSlashes])
         XCTAssertEqual(String(decoding: again, as: UTF8.self), signed)
+    }
+
+    // Thumbprint's relay and every tenant finish alike: the RA co-signs the gate's bytes, then tx 19.
+    func testFinishSendsTheGatesBytesToTheRAThenPostsTx19() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RegistryStub.self]
+        let session = URLSession(configuration: config)
+        RegistryStub.sent = []
+        let gate: [String: Any] = ["reinstatement": ["commitments": [leaf], "contract": "shyware-membership-reinstate-v1", "expected_root": leaf], "signature": "G"]
+        let r = try await DeviceSuspension.finish(gate: gate, raURL: URL(string: "https://relay.test/ra/membership-reinstate")!,
+                                                  txURL: URL(string: "https://relay.test/membership/tx")!, session: session)
+        XCTAssertEqual(r.suspended, [leaf])
+        XCTAssertEqual(RegistryStub.sent.map(\.path), ["/ra/membership-reinstate", "/membership/tx"])
+        let signed = "{\"commitments\":[\"\(leaf)\"],\"contract\":\"shyware-membership-reinstate-v1\",\"expected_root\":\"\(leaf)\"}"
+        XCTAssertEqual(String(decoding: RegistryStub.sent[0].body, as: UTF8.self), "{\"reinstatement\":\(signed),\"signature\":\"G\"}")
+        XCTAssertEqual(String(decoding: RegistryStub.sent[1].body, as: UTF8.self),
+                       "{\"data\":{\"reconciliation_signature\":\"R\",\"reinstatement\":\(signed)},\"signature\":\"G\",\"type\":19}")
     }
 }

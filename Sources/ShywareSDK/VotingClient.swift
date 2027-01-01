@@ -365,12 +365,84 @@ public actor VotingClient {
 
     // MARK: - Member registry (zk polls; core domain/state/membership.go)
 
-    private struct MembershipRegistry: Decodable { let leaves: [String]?; let members: [String]? }
+    private struct MembershipRegistry: Decodable { let leaves: [String]?; let members: [String]?; let suspended: [String]? }
     private struct Queued: Decodable { let queued: Bool? }
 
     /// This device's registration was sent and is not on the ledger yet; cast again shortly.
     public struct MembershipPending: Error, LocalizedError {
         public var errorDescription: String? { "Your membership is being registered on the ledger; try again in a minute" }
+    }
+
+    /// This device's registration is suspended (by its person, or by the relay's device memory);
+    /// it proves again after a reinstatement (AppAttestProvider.completeDeviceReinstate).
+    public struct MembershipSuspended: Error, LocalizedError {
+        public var errorDescription: String? { "This phone is suspended; reinstate it from Profile" }
+    }
+
+    /// Thumbprint's chain and config, as the enclave names them for the member registry.
+    public static let thumbprintRegistry = "thumbprint"
+
+    /// This device's registry leaf (its membership commitment) for `userId`, nil before it has one.
+    public func membershipCommitment(userId: String) -> String? {
+        guard let data = voterKeyStore.data(account: "membership-secret:\(userId)"),
+              let secret = String(data: data, encoding: .utf8), secret.count == 64 else { return nil }
+        return try? Membership.commitment(secretHex: secret)
+    }
+
+    /// Whether this device's leaf is on the registry, and whether it is suspended.
+    public func membershipState(userId: String) async throws -> (registered: Bool, suspended: Bool) {
+        guard let c = membershipCommitment(userId: userId) else { return (false, false) }
+        let registry: MembershipRegistry = try await get("/membership")
+        let suspended = (registry.suspended ?? []).contains(c)
+        return ((registry.leaves ?? []).contains(c) || suspended, suspended)
+    }
+
+    /// The enclave, sealed (Oblivious HTTP) to the manifest's pins.
+    private func sealedEnclave() throws -> NotesClient.Enclave {
+        guard let base = manifest.identity.attestationServiceBaseURL else {
+            throw ShywareError.invalidManifest("identity.attestation_service_base_url is not configured")
+        }
+        var pins = manifest.identity.attestationServiceOHTTPKeyConfigsHex ?? []
+        if pins.isEmpty, let one = manifest.identity.attestationServiceOHTTPKeyConfigHex { pins = [one] }
+        return EnclaveTransport.enclave(gateBase: base, configsHex: pins, session: session)
+    }
+
+    /// The person's proof for the registry ("~membership:registry"): this phone's Didit device secret.
+    private func registryProof(userId: String) throws -> [String: Any] {
+        guard let d = DiditDeviceStore.load(appId: manifest.app.id, account: userId) else {
+            throw ShywareError.invalidInput("This device isn't enrolled; verify your identity on it first")
+        }
+        let key = TenantEnrollment.newDeviceKey()
+        var proof: [String: Any] = try TenantEnrollment.deviceProof(device: d, devicePubHex: key.pubHex, scope: try Membership.registrationScope(commitment: "registry"))
+        proof["voter_pub_key"] = key.pubHex
+        return proof
+    }
+
+    private var relayBase: String {
+        manifest.api.baseURL.hasSuffix("/") ? String(manifest.api.baseURL.dropLast()) : manifest.api.baseURL
+    }
+
+    /// Binds this phone's App Attest key to its registry leaf at the enclave (once per key): a key
+    /// the relay's device memory trips then suspends the leaf on chain (tx 17). The relay's key
+    /// token proves the key; the leaf goes to the enclave only, over Oblivious HTTP.
+    public func bindThisDevice(userId: String, provider: AppAttestProvider, idToken: String) async throws {
+        guard provider.isSupported, let c = membershipCommitment(userId: userId) else { return }
+        let bound = "\(Self.thumbprintRegistry).registry.bound.\(c)"
+        if UserDefaults.standard.bool(forKey: bound) { return }
+        guard try await membershipState(userId: userId).registered else { return }
+        try await DeviceMemory.bind(provider: provider, relay: DeviceMemory.relay(base: relayBase, headers: ["Authorization": "Bearer \(idToken)"], session: session),
+                                    ledger: Self.thumbprintRegistry, tenant: Self.thumbprintRegistry, commitment: c,
+                                    proof: try registryProof(userId: userId), enclave: try sealedEnclave())
+        UserDefaults.standard.set(true, forKey: bound)
+    }
+
+    /// The person suspends their own devices (tx 17, reason owner): `suspend` those leaves, or every
+    /// leaf of theirs but `keep` (e.g. all but this phone after a theft).
+    public func suspendDevices(userId: String, suspend: [String]? = nil, keep: [String]? = nil) async throws -> DeviceSuspension.Result {
+        guard let txURL = URL(string: relayBase + "/membership/tx") else { throw ShywareError.invalidInput("Invalid relay URL") }
+        return try await DeviceSuspension.suspend(enclave: try sealedEnclave(), txURL: txURL, session: session,
+                                                  ledger: Self.thumbprintRegistry, tenant: Self.thumbprintRegistry,
+                                                  suspend: suspend, keep: keep, proof: try registryProof(userId: userId))
     }
 
     private func membershipSecret(for userId: String) throws -> String {
@@ -399,7 +471,8 @@ public actor VotingClient {
         let secret = try membershipSecret(for: userId)
         let registry: MembershipRegistry = try await get("/membership")
         let commitment = try Membership.commitment(secretHex: secret)
-        if (registry.leaves ?? []).contains(commitment) { return true }
+        // A suspended leaf stays registered (it shows as the suspended leaf in the tree).
+        if (registry.leaves ?? []).contains(commitment) || (registry.suspended ?? []).contains(commitment) { return true }
         let key = VoterKey()
         let scope = try Membership.registrationScope(commitment: commitment)
         let a = try await enclaveClient.attestKey(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
@@ -419,6 +492,7 @@ public actor VotingClient {
         let secret = try membershipSecret(for: userId)
         let registry: MembershipRegistry = try await get("/membership")
         let leaves = registry.leaves ?? []
+        if (registry.suspended ?? []).contains(try Membership.commitment(secretHex: secret)) { throw MembershipSuspended() }
         if leaves.contains(try Membership.commitment(secretHex: secret)) {
             let p = try Membership.prove(secretHex: secret, leaves: leaves, expectedRoot: nil, pollId: pollId, voterPubHex: voterPubHex, nonceHex: nonce)
             return ["root": p.root, "tag": p.tag, "proof": p.proofBase64]
