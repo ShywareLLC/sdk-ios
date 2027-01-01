@@ -20,7 +20,10 @@ private final class LedgerStub: URLProtocol, @unchecked Sendable {
                               posture: request.value(forHTTPHeaderField: "X-Shyware-Posture")))
         let (code, text): (Int, String) = path.hasSuffix("/dispatch") ? Self.dispatchReply
             : path.hasSuffix("/submit") ? (200, #"{"ok":true,"via":"submit"}"#)
-            : path.hasSuffix("/presence") ? (200, #"{"location_assessed":true,"recovery_location_allowed":true}"#) : (404, "{}")
+            : path.hasSuffix("/presence") ? (200, #"{"location_assessed":true,"recovery_location_allowed":true,"presence_challenge":"ch1","restricted_regions":["IR"]}"#)
+            : path.hasSuffix("/web-sessions/pending") ? (200, #"{"sessions":[{"session_id":"s1","created_at":1,"expires_at":301}]}"#)
+            : path.hasSuffix("/web-sessions/approve") ? (200, #"{"state":"approved","approved_until":9999999999,"write_only":false,"allowed_actions":["submit","recover"]}"#)
+            : path.hasSuffix("/web-sessions/deny") ? (200, #"{"state":"denied"}"#) : (404, "{}")
         let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(text.utf8))
@@ -53,6 +56,26 @@ final class TwoListSubmitterTests: XCTestCase {
         XCTAssertEqual(frame?["kind"] as? String, "chat")
         XCTAssertEqual(frame?["version"] as? Int, 1)
         XCTAssertEqual((frame?["body"] as? [String: Any])?["op"] as? String, "submit")
+    }
+
+    func testAnApprovalIsTheExactBytesWithThisDevicesPresenceVerdict() async throws {
+        let s = try TwoListSubmitter(ledgerBase: "https://x.example/api/ledger", core: "store", session: session(), bodyHeaders: { _ in ["X-Attest-Token": "t"] })
+        let pending = try await s.pendingWebSessions()
+        XCTAssertEqual(pending.map(\.sessionId), ["s1"])
+        let approval = try await s.approveWebSession(id: "s1", code: "42") { regions, _ in
+            XCTAssertEqual(regions, ["IR"])
+            return DevicePresenceVerdict(vpnActive: false, locationKnown: true, inRestrictedRegion: false)
+        }
+        XCTAssertFalse(approval.writeOnly)
+        XCTAssertEqual(approval.allowedActions, ["submit", "recover"])
+        let sent = LedgerStub.sent.last!
+        XCTAssertEqual(sent.path, "/api/ledger/web-sessions/approve")
+        XCTAssertEqual(sent.type, "application/octet-stream")
+        let body = try JSONSerialization.jsonObject(with: sent.bytes) as? [String: Any]
+        XCTAssertEqual(body?["code"] as? String, "42")
+        XCTAssertEqual((body?["device_presence"] as? [String: Any])?["challenge"] as? String, "ch1")
+        try await s.denyWebSession(id: "s1")
+        XCTAssertEqual(LedgerStub.sent.last?.path, "/api/ledger/web-sessions/deny")
     }
 
     func testARefusedFrameThrowsItsStatusAndCode() async throws {

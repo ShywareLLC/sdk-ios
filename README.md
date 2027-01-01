@@ -321,3 +321,15 @@ open the returned URL, then `completeDeviceReinstate(sessionId:enrollmentSession
 naming this phone's leaf (`VotingClient.membershipCommitment`); Thumbprint's relay is its RA.
 On tenants, `DeviceSuspension.reinstate` (a fresh Didit scan on Didit tenants);
 `NotesWallet.resumeThisDevice` reinstates. Normal phones never scan to read.
+
+## Approving a browser on every tenant (0.3.97)
+
+A browser has no device attestation, so a tenant whose manifest names its app takes a
+browser's write only under a web session the app approved (core `api/guard/websession.go`,
+the module Thumbprint's relay uses too). The browser shows a two-digit code; the app lists
+the account's waiting browsers (`TwoListSubmitter.pendingWebSessions`) and approves one with
+its code (`approveWebSession(id:code:)`): the request carries this phone's App Attest
+assertion over its exact bytes and its presence verdict against the ledger's challenge.
+From outside the restricted regions the browser may read back what it writes; from inside
+one, tunnelling or unplaced, it may only write. `denyWebSession(id:)` refuses it. A write
+with neither an attestation nor an approved session is refused, never admitted write-only.

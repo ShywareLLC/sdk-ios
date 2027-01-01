@@ -141,4 +141,45 @@ public actor TwoListSubmitter {
     }
 
     public func stopCoverTraffic() async { await cover?.stop(); cover = nil }
+
+    // MARK: - Approving a browser (core api/guard/websession.go, every tenant)
+
+    /// Browsers signed in to this account that wait for this app's approval
+    /// (their codes are shown only in the browser). A tenant whose manifest
+    /// names its app takes a browser's write only under such an approval.
+    public func pendingWebSessions() async throws -> [PendingWebSession] {
+        struct List: Decodable { let sessions: [PendingWebSession] }
+        let out = try await call("/web-sessions/pending", body: [:])
+        return try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: ["sessions": out["sessions"] ?? []])).sessions
+    }
+
+    /// Approves a waiting browser with the code it shows. The request carries
+    /// this device's App Attest assertion over its exact bytes and its presence
+    /// verdict against the ledger's challenge, whatever it says: the relay
+    /// decides what the approval grants (outside the restricted regions the
+    /// browser may read back what it writes; inside one, tunnelling or
+    /// unplaced, it may only write). Throws `DevicePresenceRefusal.unassessedNetwork`
+    /// (nothing sent) when the ledger issued no presence challenge.
+    @discardableResult
+    public func approveWebSession(id: String, code: String,
+                                  assess: @Sendable ([String], Bool) async -> DevicePresenceVerdict = { await DevicePresence.assess(restrictedRegions: $0, allowPrompt: $1) }) async throws -> WebSessionApproval {
+        let frame = try await presence()
+        guard let challenge = frame["presence_challenge"] as? String, !challenge.isEmpty else { throw DevicePresenceRefusal.unassessedNetwork }
+        let regions = frame["restricted_regions"] as? [String] ?? []
+        let verdict = await assess(regions, true)
+        let bytes = try JSONSerialization.data(withJSONObject: ["session_id": id, "code": code, "device_presence": verdict.body(challenge: challenge)], options: [.sortedKeys])
+        // The exact bytes the assertion signs: octet-stream, forwarded untouched by the consumer's server.
+        let req = try await request("/web-sessions/approve", contentType: "application/octet-stream", body: bytes)
+        let (data, response) = try await session.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw TwoListRefusal(status: status, body: ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:])
+        }
+        return (try? JSONDecoder().decode(WebSessionApproval.self, from: data)) ?? WebSessionApproval(writeOnly: true, approvedUntil: nil, allowedActions: [])
+    }
+
+    /// Refuses a waiting browser.
+    public func denyWebSession(id: String) async throws {
+        _ = try await call("/web-sessions/deny", body: ["session_id": id])
+    }
 }
