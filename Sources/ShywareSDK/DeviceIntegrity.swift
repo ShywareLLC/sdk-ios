@@ -176,7 +176,7 @@ extension AppAttestProvider {
         guard let raURL = URL(string: root + "/ra/membership-reinstate"), let txURL = URL(string: root + "/membership/tx") else {
             throw ShywareError.invalidInput("Invalid relay URL")
         }
-        return try await DeviceSuspension.finish(gate: gate, raURL: raURL, txURL: txURL, session: session)
+        return try await DeviceSuspension.finish(gate: gate, raURL: raURL, txURL: txURL, session: session, headers: ["Authorization": "Bearer \(idToken)"])
     }
 
     private func signedInJSON(_ path: String, _ body: [String: Any], relay: DeviceMemory.Relay) async throws -> Data {

@@ -41,21 +41,23 @@ public enum DeviceSuspension {
     }
 
     /// enclave: how this app reaches the enclave (NotesClient.sealedEnclave, or any Enclave).
-    public static func suspend(enclave: NotesClient.Enclave, txURL: URL, session: URLSession = .shared, ledger: String, tenant: String,
+    /// headers: added to the ledger post (Thumbprint's relay: the signed-in account's bearer token).
+    public static func suspend(enclave: NotesClient.Enclave, txURL: URL, session: URLSession = .shared, headers: [String: String] = [:], ledger: String, tenant: String,
                                suspend: [String]? = nil, keep: [String]? = nil, proof: [String: Any]) async throws -> Result {
         let (status, tx) = try await enclave("/membership/suspend", try request(ledger: ledger, tenant: tenant, suspend: suspend, keep: keep, proof: proof))
         if status == 404 { throw NotOwner() }
         guard (200..<300).contains(status) else { throw Refusal(message: tx["error"] as? String ?? "the enclave refused the suspension") }
         guard (tx["type"] as? NSNumber)?.intValue == 17, let data = tx["data"] as? [String: Any], let leaves = data["commitments"] as? [String]
         else { throw Refusal(message: "the enclave returned an unexpected transaction") }
-        let o = try await post(tx, to: txURL, session: session, what: "suspension")
+        let o = try await post(tx, to: txURL, session: session, headers: headers, what: "suspension")
         return Result(suspended: leaves, height: (o["height"] as? String) ?? (o["height"] as? NSNumber)?.stringValue)
     }
 
-    static func post(_ tx: [String: Any], to url: URL, session: URLSession, what: String) async throws -> [String: Any] {
+    static func post(_ tx: [String: Any], to url: URL, session: URLSession, headers: [String: String] = [:], what: String) async throws -> [String: Any] {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         req.httpBody = try JSONSerialization.data(withJSONObject: tx, options: [.sortedKeys, .withoutEscapingSlashes])  // the signed bytes: the enclave signs sorted keys
         let (body, response) = try await session.data(for: req)
         let o = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
@@ -75,13 +77,14 @@ public enum DeviceSuspension {
     }
 
     /// Steps 2 and 3, the same for every config: the RA co-signs the gate's reinstatement once
-    /// (raURL), then the device posts tx 19 (txURL). gate: {reinstatement, signature}.
-    public static func finish(gate: [String: Any], raURL: URL, txURL: URL, session: URLSession = .shared) async throws -> Result {
+    /// (raURL), then the device posts tx 19 (txURL). gate: {reinstatement, signature}. headers: added
+    /// to both posts (Thumbprint's relay: the signed-in account's bearer token).
+    public static func finish(gate: [String: Any], raURL: URL, txURL: URL, session: URLSession = .shared, headers: [String: String] = [:]) async throws -> Result {
         guard let r = gate["reinstatement"] as? [String: Any], let leaves = r["commitments"] as? [String], let signature = gate["signature"] as? String
         else { throw Refusal(message: gate["error"] as? String ?? "the enclave refused the reinstatement") }
-        let ra = try await post(["reinstatement": r, "signature": signature], to: raURL, session: session, what: "reinstatement")
+        let ra = try await post(["reinstatement": r, "signature": signature], to: raURL, session: session, headers: headers, what: "reinstatement")
         guard let raSig = ra["reconciliation_signature"] as? String else { throw Refusal(message: ra["error"] as? String ?? "the reconciling authority refused") }
-        let o = try await post(["type": 19, "data": ["reinstatement": r, "reconciliation_signature": raSig], "signature": signature], to: txURL, session: session, what: "reinstatement")
+        let o = try await post(["type": 19, "data": ["reinstatement": r, "reconciliation_signature": raSig], "signature": signature], to: txURL, session: session, headers: headers, what: "reinstatement")
         return Result(suspended: leaves, height: (o["height"] as? String) ?? (o["height"] as? NSNumber)?.stringValue)
     }
 }

@@ -438,9 +438,9 @@ public actor VotingClient {
 
     /// The person suspends their own devices (tx 17, reason owner): `suspend` those leaves, or every
     /// leaf of theirs but `keep` (e.g. all but this phone after a theft).
-    public func suspendDevices(userId: String, suspend: [String]? = nil, keep: [String]? = nil) async throws -> DeviceSuspension.Result {
+    public func suspendDevices(userId: String, idToken: String, suspend: [String]? = nil, keep: [String]? = nil) async throws -> DeviceSuspension.Result {
         guard let txURL = URL(string: relayBase + "/membership/tx") else { throw ShywareError.invalidInput("Invalid relay URL") }
-        return try await DeviceSuspension.suspend(enclave: try sealedEnclave(), txURL: txURL, session: session,
+        return try await DeviceSuspension.suspend(enclave: try sealedEnclave(), txURL: txURL, session: session, headers: ["Authorization": "Bearer \(idToken)"],
                                                   ledger: Self.thumbprintRegistry, tenant: Self.thumbprintRegistry,
                                                   suspend: suspend, keep: keep, proof: try registryProof(userId: userId))
     }

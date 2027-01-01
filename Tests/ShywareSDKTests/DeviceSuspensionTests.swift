@@ -2,7 +2,7 @@ import XCTest
 @testable import ShywareSDK
 
 private final class RegistryStub: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var sent: [(path: String, body: Data)] = []
+    nonisolated(unsafe) static var sent: [(path: String, body: Data, auth: String?)] = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -13,7 +13,7 @@ private final class RegistryStub: URLProtocol, @unchecked Sendable {
             while stream.hasBytesAvailable { let n = stream.read(&buf, maxLength: buf.count); if n <= 0 { break }; data.append(buf, count: n) }
         }
         let path = request.url!.path
-        Self.sent.append((path, data))
+        Self.sent.append((path, data, request.value(forHTTPHeaderField: "Authorization")))
         let text = path == "/ra/membership-reinstate" ? #"{"reconciliation_signature":"R"}"# : #"{"committed":true}"#
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -81,9 +81,10 @@ final class DeviceSuspensionTests: XCTestCase {
         RegistryStub.sent = []
         let gate: [String: Any] = ["reinstatement": ["commitments": [leaf], "contract": "shyware-membership-reinstate-v1", "expected_root": leaf], "signature": "G"]
         let r = try await DeviceSuspension.finish(gate: gate, raURL: URL(string: "https://relay.test/ra/membership-reinstate")!,
-                                                  txURL: URL(string: "https://relay.test/membership/tx")!, session: session)
+                                                  txURL: URL(string: "https://relay.test/membership/tx")!, session: session, headers: ["Authorization": "Bearer t"])
         XCTAssertEqual(r.suspended, [leaf])
         XCTAssertEqual(RegistryStub.sent.map(\.path), ["/ra/membership-reinstate", "/membership/tx"])
+        XCTAssertEqual(RegistryStub.sent.map(\.auth), ["Bearer t", "Bearer t"], "Thumbprint's relay takes writes from signed-in accounts only")
         let signed = "{\"commitments\":[\"\(leaf)\"],\"contract\":\"shyware-membership-reinstate-v1\",\"expected_root\":\"\(leaf)\"}"
         XCTAssertEqual(String(decoding: RegistryStub.sent[0].body, as: UTF8.self), "{\"reinstatement\":\(signed),\"signature\":\"G\"}")
         XCTAssertEqual(String(decoding: RegistryStub.sent[1].body, as: UTF8.self),
