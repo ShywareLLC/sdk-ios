@@ -46,6 +46,7 @@ public actor TwoListSubmitter {
     /// - Parameters:
     ///   - paths: every kind this submitter sends, with the path a plain submit takes. Default: `core` to /submit.
     ///   - bodyHeaders: headers made over the exact bytes of each request (App Attest's X-Attest-Token).
+    ///     Default: this relay's App Attest key (TenantDeviceMemory.bodyHeaders).
     ///   - onReply: sees every reply body, framed or plain.
     public init(ledgerBase: String, core: String, session: URLSession = .shared,
                 headers: @escaping @Sendable () async throws -> [String: String] = { [:] },
@@ -60,7 +61,10 @@ public actor TwoListSubmitter {
         self.session = session; self.headers = headers; self.writeOnly = writeOnly
         self.dispatchRoute = dispatch
         self.paths = paths; self.kinds = Set(paths.keys)
-        self.bodyHeaders = bodyHeaders; self.onReply = onReply
+        // Default: an App Attest assertion over each request's bytes, under the tenant relay's device
+        // memory (TenantDeviceMemory); none where App Attest is unavailable.
+        self.bodyHeaders = bodyHeaders ?? TenantDeviceMemory.bodyHeaders(TenantDeviceMemory.provider(ledgerBase: ledgerBase, session: session))
+        self.onReply = onReply
     }
 
     private func request(_ path: String, contentType: String? = nil, body: Data? = nil) async throws -> URLRequest {
