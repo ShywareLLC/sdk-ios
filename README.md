@@ -296,13 +296,13 @@ post-quantum on every supported iOS, transport sealing only from 26.
 libraries, jailbreak files, `DYLD_INSERT_LIBRARIES`, a writable path outside the
 sandbox) and the SHA-256 of the main executable's `__TEXT` as mapped in memory.
 `AppAttestProvider.reportIntegrity(relay:idToken:)` sends it to the relay's
-`POST /attest/integrity` under an assertion covering its bytes. The relay blocks
+`POST /attest/integrity` under an assertion covering its bytes. The relay suspends
 the key on any signal, or on a code hash a supermajority of other keys on the
-same build don't share. A blocked key's votes count write-only and its claims
+same build don't share. A suspended key's votes count write-only and its claims
 are ignored. A hooked app can lie in this report: it catches tweaks that don't
 hide. The relay's memory of each key (assertion counter, accounts per key) and a
 Didit scan cover the rest. Simulator and debug builds send no signals or hash.
-A blocked phone clears its own key with a fresh Didit scan matched to the
-account's enrollment portrait: `startDeviceClear(enrollmentSessionId:relay:idToken:)`,
-open the returned URL, then `completeDeviceClear(sessionId:...)`. The cleared key
+A suspended phone reinstates its own key with a fresh Didit scan matched to the
+account's enrollment portrait: `startDeviceReinstate(enrollmentSessionId:relay:idToken:)`,
+open the returned URL, then `completeDeviceReinstate(sessionId:...)`. The reinstated key
 is then exempt from the tripwire; normal phones never scan to read.

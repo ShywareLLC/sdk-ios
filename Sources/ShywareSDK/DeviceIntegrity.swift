@@ -10,7 +10,7 @@ import MachO
 /// The app's own tripwire: signs of careless tampering, sent to the relay under
 /// an App Attest assertion (POST /attest/integrity), where any signal, or a
 /// code hash a supermajority of other phones on the same build don't share,
-/// blocks this device's key. A blocked key's votes count write-only and its
+/// suspends this device's key. A suspended key's votes count write-only and its
 /// claims (such as a device age signal) are ignored.
 ///
 /// A hooked app can lie here: this catches tweaks that don't bother hiding,
@@ -21,7 +21,7 @@ public struct DeviceIntegrityReport: Codable, Equatable, Sendable {
     public var textHash: String
     public var signals: [String]
     /// DeviceCheck token: Apple's per-phone bits let the relay remember a
-    /// block across reinstalls. Nil where DeviceCheck is unsupported.
+    /// suspension across reinstalls. Nil where DeviceCheck is unsupported.
     public var deviceToken: String? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -138,7 +138,7 @@ extension AppAttestProvider {
 
     /// Sends `report` to the relay's POST /attest/integrity under an assertion covering its exact
     /// bytes (DeviceMemory.reportIntegrity). Returns whether the relay now holds this device's key
-    /// as blocked. Throws only when the report couldn't be sent.
+    /// as suspended. Throws only when the report couldn't be sent.
     @discardableResult
     public func reportIntegrity(_ report: DeviceIntegrityReport = DeviceIntegrity.assess(),
                                 relay: URL, idToken: String,
@@ -148,28 +148,28 @@ extension AppAttestProvider {
                                                       relay: thumbprintRelay(relay, idToken: idToken, session: session))
     }
 
-    /// Starts clearing this phone's blocked key: Thumbprint's identity check, a fresh Didit scan
-    /// matched against the account's enrollment portrait (relay POST /attest/clear/start). Open the
-    /// returned URL, then call `completeDeviceClear`.
-    public func startDeviceClear(enrollmentSessionId: String, relay: URL, idToken: String,
+    /// Starts reinstating this phone's suspended key: Thumbprint's identity check, a fresh Didit scan
+    /// matched against the account's enrollment portrait (relay POST /attest/reinstate/start). Open the
+    /// returned URL, then call `completeDeviceReinstate`.
+    public func startDeviceReinstate(enrollmentSessionId: String, relay: URL, idToken: String,
                                  session: URLSession = .shared) async throws -> VoteRecoverySession {
-        let data = try await assertedJSON("/attest/clear/start", ["enrollment_session_id": enrollmentSessionId],
+        let data = try await assertedJSON("/attest/reinstate/start", ["enrollment_session_id": enrollmentSessionId],
                                           relay: thumbprintRelay(relay, idToken: idToken, session: session))
         return try JSONDecoder().decode(VoteRecoverySession.self, from: data)
     }
 
-    /// Finishes the clear once the scan is done: the enclave's approval (/attest/clear/approve),
-    /// Thumbprint's RA co-sign (/ra/device-clear), then the clear on both signatures
-    /// (DeviceMemory.clear, the same two-party clear as every tenant). Returns true when cleared.
+    /// Finishes the reinstatement once the scan is done: the enclave's approval (/attest/reinstate/approve),
+    /// Thumbprint's RA co-sign (/ra/device-reinstate), then the reinstatement on both signatures
+    /// (DeviceMemory.reinstate, the same two-party reinstatement as every tenant). Returns true when reinstated.
     @discardableResult
-    public func completeDeviceClear(sessionId: String, enrollmentSessionId: String, relay: URL, idToken: String,
+    public func completeDeviceReinstate(sessionId: String, enrollmentSessionId: String, relay: URL, idToken: String,
                                     session: URLSession = .shared) async throws -> Bool {
         let r = thumbprintRelay(relay, idToken: idToken, session: session)
-        let data = try await assertedJSON("/attest/clear/approve", ["session_id": sessionId, "enrollment_session_id": enrollmentSessionId], relay: r)
+        let data = try await assertedJSON("/attest/reinstate/approve", ["session_id": sessionId, "enrollment_session_id": enrollmentSessionId], relay: r)
         guard let approval = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["approval"] as? [String: Any] else {
             throw ShywareError.apiError("The relay gave no approval for this phone.")
         }
-        return try await DeviceMemory.clear(approval: approval, keyId: try await attestKey(), raPath: "/ra/device-clear",
+        return try await DeviceMemory.reinstate(approval: approval, keyId: try await attestKey(), raPath: "/ra/device-reinstate",
                                             assertion: DeviceMemory.assertion(self), relay: r)
     }
 
