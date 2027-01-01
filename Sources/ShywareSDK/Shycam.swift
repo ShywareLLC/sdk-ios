@@ -245,13 +245,14 @@ public actor CamClient {
 
     public init(tenant: String, chainId: String, apiBase: String,
                 enroll: @escaping @Sendable (_ scope: String, _ devicePubHex: String, _ streamNonce: String) async throws -> ScopeAttestation,
-                keys: ScopeKeys, session: URLSession = .shared, writeOnly: @escaping @Sendable () async -> Bool = { false }) {
+                keys: ScopeKeys, session: URLSession = .shared, writeOnly: @escaping @Sendable () async -> Bool = { false },
+                device: TenantDevice? = nil) {
         self.tenant = tenant; self.chainId = chainId
         let root = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
         self.root = root
         self.enroll = enroll; self.keys = keys; self.session = session
         // "cam" is a valid core, so this cannot throw.
-        self.submitter = try! TwoListSubmitter(ledgerBase: root, core: "cam", session: session, writeOnly: writeOnly)
+        self.submitter = try! TwoListSubmitter(ledgerBase: root, core: "cam", session: session, writeOnly: writeOnly, device: device)
     }
 
     private func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? s }

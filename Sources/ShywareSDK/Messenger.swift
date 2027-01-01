@@ -139,7 +139,8 @@ public actor Messenger {
                 idToken: @escaping @Sendable () async throws -> String,
                 headers: @escaping @Sendable () async throws -> [String: String],
                 session: URLSession = .shared,
-                writeOnly: @escaping @Sendable () async -> Bool = { false }) {
+                writeOnly: @escaping @Sendable () async -> Bool = { false },
+                device: TenantDevice? = nil) {
         self.tenant = tenant
         self.ledger = ledger
         self.gate = gateBase.hasSuffix("/") ? String(gateBase.dropLast()) : gateBase
@@ -149,7 +150,7 @@ public actor Messenger {
         self.session = session
         let root = self.root
         // "chat" is a valid core, so this cannot throw.
-        self.submitter = try! TwoListSubmitter(ledgerBase: root + "/ledger", core: "chat", session: session, writeOnly: writeOnly)
+        self.submitter = try! TwoListSubmitter(ledgerBase: root + "/ledger", core: "chat", session: session, writeOnly: writeOnly, device: device)
     }
 
     private func submitEntry(_ envelope: [String: Any]) async throws {

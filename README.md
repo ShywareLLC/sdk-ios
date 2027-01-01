@@ -339,3 +339,20 @@ Since 0.3.98 a browser registers as a device of the tenant's member registry (we
 show `commitmentLabel` beside the code, as the browser does), and the approval must name the
 same leaf: `approveWebSession(id:code:commitment:)`. The browser's writes then carry a one-time
 membership proof, never the session or the account.
+
+## This phone as a registered device of the tenant (0.3.99)
+
+`TenantDevice` is the phone's side for every store, chat and cam tenant (Keybox, Theoretical,
+Informant, Scytale, Pass); the notes wallets and Thumbprint's VotingClient keep their own
+person-bound leaves. Make one at sign-in and pass it to the clients (`SealedVault`, `Messenger`,
+`CamClient`, or any `TwoListSubmitter` via `device:`): its one App Attest key, under the members
+mount (`<apiBase>/api/members`), signs every write, and the phone registers before its first
+write. A registration binds the key to the leaf at the enclave first, then submits the attested
+registration; so a registered phone is never left unbound, and a leaf that left the registry is
+suspended (reinstate it from Devices), never silently registered again. Without App Attest (a
+simulator) the phone writes nothing. The identity check is the config's: the sign-in's ID token by
+default, or `proof` and `enroll` for a Didit tenant.
+
+`BrowserApprovalView(device:appName:)` is the one approve-a-browser screen: it lists the
+account's waiting browsers with the leaf each shows, takes the two-digit code, and approves with
+the phone's assertion naming that leaf (`approveBrowser(_:code:)`), or denies.

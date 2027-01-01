@@ -62,14 +62,14 @@ public actor SealedVault {
                 idToken: @escaping @Sendable () async throws -> String?,
                 items: String = "vault", gateBase: String = "https://attest.thumbprint.us:8443", ledger: String = "community",
                 session: URLSession = .shared, publishTries: Int = 20, waitSeconds: Double = 1.5,
-                ohttpKeyConfigsHex: [String]? = nil, recipient: Bool = false, factor: PasskeyFactor? = nil) throws {
+                ohttpKeyConfigsHex: [String]? = nil, recipient: Bool = false, factor: PasskeyFactor? = nil, device: TenantDevice? = nil) throws {
         self.tenant = tenant; self.bucket = bucket; self.domain = domain; self.items = items; self.ledger = ledger
         self.scope = "\(tenant)/store/\(bucket)"
         self.root = (apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase) + "/api"
         self.idToken = idToken
         self.enclave = TenantEnrollmentClient(gateBase: gateBase, session: session, ohttpKeyConfigsHex: ohttpKeyConfigsHex)
         self.sealedEnclave = EnclaveTransport.enclave(gateBase: gateBase, configsHex: ohttpKeyConfigsHex, session: session)
-        self.submitter = try TwoListSubmitter(ledgerBase: root + "/ledger", core: "store", session: session)
+        self.submitter = try TwoListSubmitter(ledgerBase: root + "/ledger", core: "store", session: session, device: device)
         self.session = session
         self.publishTries = publishTries
         self.waitNanos = UInt64(waitSeconds * 1_000_000_000)

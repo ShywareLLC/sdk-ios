@@ -42,18 +42,23 @@ public actor TwoListSubmitter {
     private let onReply: (@Sendable ([String: Any]) async -> Void)?
     private var dispatchRoute: Bool
     private var cover: CoverTrafficAdapter?
+    private let device: TenantDevice?
+    private var registered = false
 
     /// - Parameters:
     ///   - paths: every kind this submitter sends, with the path a plain submit takes. Default: `core` to /submit.
     ///   - bodyHeaders: headers made over the exact bytes of each request (App Attest's X-Attest-Token).
     ///     Default: this relay's App Attest key (DeviceMemory.bodyHeaders).
     ///   - onReply: sees every reply body, framed or plain.
+    ///   - device: this phone as a registered device of the tenant (TenantDevice): its one App Attest
+    ///     key signs every write, and the phone registers (bound first) before its first write.
     public init(ledgerBase: String, core: String, session: URLSession = .shared,
                 headers: @escaping @Sendable () async throws -> [String: String] = { [:] },
                 writeOnly: @escaping @Sendable () async -> Bool = { false },
                 dispatch: Bool = true, paths: [String: String] = [:],
                 bodyHeaders: (@Sendable (Data) async throws -> [String: String])? = nil,
-                onReply: (@Sendable ([String: Any]) async -> Void)? = nil) throws {
+                onReply: (@Sendable ([String: Any]) async -> Void)? = nil,
+                device: TenantDevice? = nil) throws {
         let paths = paths.isEmpty ? [core: "/submit"] : paths
         guard paths.keys.allSatisfy(CoverTrafficAdapter.validKind), paths[core] != nil else { throw ShywareError.invalidInput("Invalid core") }
         self.core = core
@@ -63,8 +68,10 @@ public actor TwoListSubmitter {
         self.paths = paths; self.kinds = Set(paths.keys)
         // Default: an App Attest assertion over each request's bytes, under the tenant relay's device
         // memory (DeviceMemory); none where App Attest is unavailable.
-        self.bodyHeaders = bodyHeaders ?? DeviceMemory.bodyHeaders(DeviceMemory.provider(ledgerBase: ledgerBase, session: session))
+        self.bodyHeaders = bodyHeaders ?? device?.bodyHeaders
+            ?? DeviceMemory.bodyHeaders(DeviceMemory.provider(ledgerBase: ledgerBase, session: session))
         self.onReply = onReply
+        self.device = device
     }
 
     private func request(_ path: String, contentType: String? = nil, body: Data? = nil) async throws -> URLRequest {
@@ -112,6 +119,8 @@ public actor TwoListSubmitter {
     public func submit(_ envelope: [String: Any], kind: String? = nil) async throws -> [String: Any] {
         let kind = kind ?? core
         guard let path = paths[kind] else { throw ShywareError.invalidInput("Invalid dispatch kind") }
+        // A write counts only from a registered, bound device: register once, before the first.
+        if let device, !registered { try await device.register(); registered = true }
         let body = try JSONSerialization.data(withJSONObject: envelope)
         if let cover {
             let reply = try await cover.submit(kind: kind, body: body)
