@@ -1440,9 +1440,17 @@ public struct PendingWebSession: Decodable, Sendable, Equatable, Identifiable {
     public let expiresAt: Date
     /// A v2 browser's X-Wing key, as the relay carries it; trusted only against the QR code's commitment.
     public let browserKeyXWing: String?
+    /// The browser's registry leaf, when it asks to register as a device of
+    /// the tenant (web browserDevice.js); the approval must name it.
+    public let commitment: String?
     public var id: String { sessionId }
+    /// What the browser shows beside its code ("ab12 cd34"), for the person to compare.
+    public var commitmentLabel: String? {
+        guard let c = commitment, c.count >= 8 else { return nil }
+        return "\(c.prefix(4)) \(c.dropFirst(4).prefix(4))"
+    }
 
-    enum CodingKeys: String, CodingKey { case sessionId = "session_id", createdAt = "created_at", expiresAt = "expires_at", browserKeyXWing = "browser_key_xwing" }
+    enum CodingKeys: String, CodingKey { case sessionId = "session_id", createdAt = "created_at", expiresAt = "expires_at", browserKeyXWing = "browser_key_xwing", commitment }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1450,6 +1458,7 @@ public struct PendingWebSession: Decodable, Sendable, Equatable, Identifiable {
         createdAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .createdAt)))
         expiresAt = Date(timeIntervalSince1970: TimeInterval(try c.decode(Int64.self, forKey: .expiresAt)))
         browserKeyXWing = try c.decodeIfPresent(String.self, forKey: .browserKeyXWing)
+        commitment = try c.decodeIfPresent(String.self, forKey: .commitment)
     }
 }
 

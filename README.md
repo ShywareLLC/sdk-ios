@@ -333,3 +333,9 @@ assertion over its exact bytes and its presence verdict against the ledger's cha
 From outside the restricted regions the browser may read back what it writes; from inside
 one, tunnelling or unplaced, it may only write. `denyWebSession(id:)` refuses it. A write
 with neither an attestation nor an approved session is refused, never admitted write-only.
+
+Since 0.3.98 a browser registers as a device of the tenant's member registry (web
+`clients/browserDevice`): its session names its registry leaf (`PendingWebSession.commitment`;
+show `commitmentLabel` beside the code, as the browser does), and the approval must name the
+same leaf: `approveWebSession(id:code:commitment:)`. The browser's writes then carry a one-time
+membership proof, never the session or the account.

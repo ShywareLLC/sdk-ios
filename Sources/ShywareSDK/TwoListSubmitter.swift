@@ -160,14 +160,19 @@ public actor TwoListSubmitter {
     /// browser may read back what it writes; inside one, tunnelling or
     /// unplaced, it may only write). Throws `DevicePresenceRefusal.unassessedNetwork`
     /// (nothing sent) when the ledger issued no presence challenge.
+    /// `commitment`: the pending session's leaf when the browser registers as
+    /// a device (pass `PendingWebSession.commitment`); the ledger approves that
+    /// leaf only.
     @discardableResult
-    public func approveWebSession(id: String, code: String,
+    public func approveWebSession(id: String, code: String, commitment: String? = nil,
                                   assess: @Sendable ([String], Bool) async -> DevicePresenceVerdict = { await DevicePresence.assess(restrictedRegions: $0, allowPrompt: $1) }) async throws -> WebSessionApproval {
         let frame = try await presence()
         guard let challenge = frame["presence_challenge"] as? String, !challenge.isEmpty else { throw DevicePresenceRefusal.unassessedNetwork }
         let regions = frame["restricted_regions"] as? [String] ?? []
         let verdict = await assess(regions, true)
-        let bytes = try JSONSerialization.data(withJSONObject: ["session_id": id, "code": code, "device_presence": verdict.body(challenge: challenge)], options: [.sortedKeys])
+        var body: [String: Any] = ["session_id": id, "code": code, "device_presence": verdict.body(challenge: challenge)]
+        if let commitment { body["commitment"] = commitment }
+        let bytes = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         // The exact bytes the assertion signs: octet-stream, forwarded untouched by the consumer's server.
         let req = try await request("/web-sessions/approve", contentType: "application/octet-stream", body: bytes)
         let (data, response) = try await session.data(for: req)
