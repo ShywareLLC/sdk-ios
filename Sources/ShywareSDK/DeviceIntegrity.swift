@@ -131,78 +131,55 @@ public enum DeviceIntegrity {
 }
 
 extension AppAttestProvider {
-    /// Sends `report` to the relay's POST /attest/integrity under an assertion
-    /// covering its exact bytes. Returns whether the relay now holds this
-    /// device's key as blocked. Throws only when the report couldn't be sent.
+    /// Thumbprint's relay, as the signed-in account (DeviceMemory does the rest).
+    private func thumbprintRelay(_ relay: URL, idToken: String, session: URLSession) -> DeviceMemory.Relay {
+        DeviceMemory.relay(base: relay.absoluteString, headers: ["Authorization": "Bearer \(idToken)"], session: session)
+    }
+
+    /// Sends `report` to the relay's POST /attest/integrity under an assertion covering its exact
+    /// bytes (DeviceMemory.reportIntegrity). Returns whether the relay now holds this device's key
+    /// as blocked. Throws only when the report couldn't be sent.
     @discardableResult
     public func reportIntegrity(_ report: DeviceIntegrityReport = DeviceIntegrity.assess(),
                                 relay: URL, idToken: String,
                                 session: URLSession = .shared) async throws -> Bool {
         try await attestKey()
-        var report = report
-        if report.deviceToken == nil { report.deviceToken = await DeviceIntegrity.deviceCheckToken() }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        let body = try encoder.encode(report)
-        let token = try await attestToken(requestData: body)
-        var request = URLRequest(url: relay.appendingPathComponent("attest/integrity"))
-        request.httpMethod = "POST"
-        request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("ios", forHTTPHeaderField: "X-Attest-Platform")
-        request.setValue(String(decoding: token, as: UTF8.self), forHTTPHeaderField: "X-Attest-Token")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw ShywareError.apiError("The device integrity report was not accepted.")
-        }
-        let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return answer?["blocked"] as? Bool ?? false
+        return try await DeviceMemory.reportIntegrity(report, assertion: DeviceMemory.assertion(self),
+                                                      relay: thumbprintRelay(relay, idToken: idToken, session: session))
     }
 
-    /// Starts clearing this phone's blocked key: a fresh Didit scan matched
-    /// against the account's enrollment portrait (relay POST /attest/clear/start,
-    /// enclave /recovery/device/start). Open the returned URL, then call
-    /// `completeDeviceClear`. Normal phones never need this; only a key the
-    /// relay blocked (`reportIntegrity` returned true) does.
+    /// Starts clearing this phone's blocked key: Thumbprint's identity check, a fresh Didit scan
+    /// matched against the account's enrollment portrait (relay POST /attest/clear/start). Open the
+    /// returned URL, then call `completeDeviceClear`.
     public func startDeviceClear(enrollmentSessionId: String, relay: URL, idToken: String,
                                  session: URLSession = .shared) async throws -> VoteRecoverySession {
-        let data = try await signedRelayPost("attest/clear/start", body: ["enrollment_session_id": enrollmentSessionId],
-                                             relay: relay, idToken: idToken, session: session)
+        let data = try await assertedJSON("/attest/clear/start", ["enrollment_session_id": enrollmentSessionId],
+                                          relay: thumbprintRelay(relay, idToken: idToken, session: session))
         return try JSONDecoder().decode(VoteRecoverySession.self, from: data)
     }
 
-    /// Finishes the clear once the scan is done. Returns true when the relay
-    /// cleared the key: reads, changes and recovery work on this phone again.
+    /// Finishes the clear once the scan is done: the enclave's approval (/attest/clear/approve),
+    /// Thumbprint's RA co-sign (/ra/device-clear), then the clear on both signatures
+    /// (DeviceMemory.clear, the same two-party clear as every tenant). Returns true when cleared.
     @discardableResult
     public func completeDeviceClear(sessionId: String, enrollmentSessionId: String, relay: URL, idToken: String,
                                     session: URLSession = .shared) async throws -> Bool {
-        var body = ["session_id": sessionId, "enrollment_session_id": enrollmentSessionId]
-        // Clears the phone's DeviceCheck block bit along with the key.
-        if let deviceToken = await DeviceIntegrity.deviceCheckToken() { body["device_token"] = deviceToken }
-        let data = try await signedRelayPost("attest/clear", body: body,
-                                             relay: relay, idToken: idToken, session: session)
-        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["cleared"] as? Bool ?? false
+        let r = thumbprintRelay(relay, idToken: idToken, session: session)
+        let data = try await assertedJSON("/attest/clear/approve", ["session_id": sessionId, "enrollment_session_id": enrollmentSessionId], relay: r)
+        guard let approval = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["approval"] as? [String: Any] else {
+            throw ShywareError.apiError("The relay gave no approval for this phone.")
+        }
+        return try await DeviceMemory.clear(approval: approval, keyId: try await attestKey(), raPath: "/ra/device-clear",
+                                            assertion: DeviceMemory.assertion(self), relay: r)
     }
 
-    private func signedRelayPost(_ path: String, body: [String: String], relay: URL, idToken: String,
-                                 session: URLSession) async throws -> Data {
+    private func assertedJSON(_ path: String, _ body: [String: String], relay: DeviceMemory.Relay) async throws -> Data {
         try await attestKey()
         let bytes = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
-        let token = try await attestToken(requestData: bytes)
-        var request = URLRequest(url: relay.appendingPathComponent(path))
-        request.httpMethod = "POST"
-        request.httpBody = bytes
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(idToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("ios", forHTTPHeaderField: "X-Attest-Platform")
-        request.setValue(String(decoding: token, as: UTF8.self), forHTTPHeaderField: "X-Attest-Token")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw ShywareError.apiError("No response from the relay.") }
-        guard (200..<300).contains(http.statusCode) else {
-            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            throw ShywareError.apiError(message ?? "The relay refused this request (\(http.statusCode)).")
+        let (status, out) = try await relay(path, bytes, DeviceMemory.asserted(try await DeviceMemory.assertion(self)(bytes)))
+        guard (200..<300).contains(status) else {
+            throw ShywareError.apiError(out["error"] as? String ?? "The relay refused this request (\(status)).")
         }
-        return data
+        return try JSONSerialization.data(withJSONObject: out)
     }
 }
