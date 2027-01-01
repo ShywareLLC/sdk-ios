@@ -130,6 +130,7 @@ public final class NotesWallet: @unchecked Sendable {
         if try await notes.registry().contains(leaf) {
             UserDefaults.standard.set(true, forKey: published)
             isSuspended = false
+            await bindThisDevice(leaf: leaf)
             return
         }
         if UserDefaults.standard.bool(forKey: published) { isSuspended = true; return }
@@ -175,13 +176,32 @@ public final class NotesWallet: @unchecked Sendable {
         } catch is DeviceSuspension.NotOwner { return 0 }
     }
 
-    /// Registers this phone again with a new leaf (a new device secret); it can send once the gate publishes it.
+    /// Reinstates this phone's leaf (registry tx 19): the enclave signs after a fresh Didit scan on
+    /// this phone (run startVerification / finishVerification first), the tenant RA co-signs once,
+    /// and the server forwards it. Whoever suspended it (the person, or the relay's device memory),
+    /// the same two parties put it back. Throws DeviceSuspension.FreshScanRequired without a fresh scan.
     public func resumeThisDevice() async throws {
-        guard let device, let keys, let address = receiveAddress else { throw Failure(message: "Connect first.") }
-        deviceStore.forget(tenant: tenant)
-        try deviceStore.saveAddress(address, tenant: tenant)
+        _ = try await DeviceSuspension.reinstate(enclave: enclave, raURL: URL(string: "\(apiBase)\(prefix)/membership-reinstate")!,
+                                                 txURL: URL(string: "\(apiBase)/api/members/reinstate")!, ledger: ledger, tenant: tenant,
+                                                 reinstate: [try thisLeaf()], proof: try suspensionProof())
         isSuspended = false
-        try await register(device: device, keys: keys)
+    }
+
+    /// Binds this phone's App Attest key to its leaf at the enclave, so a tripped key suspends the
+    /// leaf on the registry. Best effort: where App Attest is unavailable the key stays unbound and
+    /// the relay keeps it write-only if it trips.
+    private func bindThisDevice(leaf: String) async {
+        let provider = DeviceMemory.provider(ledgerBase: "\(apiBase)\(prefix)")
+        guard provider.isSupported, let proof = try? suspensionProof() else { return }
+        let bound = "\(tenant).registry.bound.\(leaf)"
+        if UserDefaults.standard.bool(forKey: bound) { return }
+        do {
+            try await DeviceMemory.bindTenant(provider: provider, ledgerBase: "\(apiBase)\(prefix)", ledger: ledger, tenant: tenant,
+                                              commitment: leaf, proof: proof, enclave: enclave)
+            UserDefaults.standard.set(true, forKey: bound)
+        } catch {
+            // Unbound: tried again at the next connect.
+        }
     }
 
     // MARK: - Notes

@@ -28,4 +28,26 @@ final class DeviceSuspensionTests: XCTestCase {
             XCTFail("expected a refusal")
         } catch let r as DeviceSuspension.Refusal { XCTAssertTrue(r.message.contains("unexpected")) }
     }
+
+    func testAReinstatementNamesItsListAndAStaleDiditCredentialAsksForAFreshScan() async throws {
+        let body = try DeviceSuspension.request(ledger: "community", tenant: "oneway-wiki", suspend: [leaf], keep: nil, proof: [:], verb: "reinstate")
+        XCTAssertEqual(body["reinstate"] as? [String], [leaf]); XCTAssertNil(body["suspend"])
+        let enclave: NotesClient.Enclave = { path, _ in
+            XCTAssertEqual(path, "/membership/reinstate")
+            return (428, ["error": "A fresh verification is required", "code": "fresh_scan_required"])
+        }
+        do {
+            _ = try await DeviceSuspension.reinstate(enclave: enclave, raURL: URL(string: "https://127.0.0.1:1/ra")!, txURL: URL(string: "https://127.0.0.1:1/tx")!,
+                                                     ledger: "community", tenant: "oneway-wiki", reinstate: [leaf], proof: [:])
+            XCTFail("expected FreshScanRequired")
+        } catch is DeviceSuspension.FreshScanRequired {}
+    }
+
+    func testSortedKeysReproduceTheBytesTheGateSigned() throws {
+        // The enclave emits {commitments, contract, expected_root}; re-encoded with sorted keys, the same bytes.
+        let signed = "{\"commitments\":[\"\(leaf)\"],\"contract\":\"shyware-membership-reinstate-v1\",\"expected_root\":\"\(leaf)\"}"
+        let parsed = try JSONSerialization.jsonObject(with: Data(signed.utf8))
+        let again = try JSONSerialization.data(withJSONObject: parsed, options: [.sortedKeys, .withoutEscapingSlashes])
+        XCTAssertEqual(String(decoding: again, as: UTF8.self), signed)
+    }
 }

@@ -9,33 +9,17 @@ final class DeviceMemoryTests: XCTestCase {
          "person": String(repeating: "ab", count: 32), "expires_at": 1_800_000_120, "sig": "E"]
     }
 
-    func testATenantClearGoesEnclaveThenRAThenRelayUnderAnAssertionOverTheExactBytes() async throws {
-        let log = Log(), asked = Log()
-        let enclave: NotesClient.Enclave = { path, body in
-            await asked.add((path, try JSONSerialization.data(withJSONObject: body, options: .sortedKeys), [:]))
-            return (200, ["approval": Self.approval(body["key_id"] as! String)])
-        }
+    func testTheKeyTokenIsAskedUnderAnAssertionOverItsExactBytes() async throws {
+        let log = Log()
         let relay: DeviceMemory.Relay = { path, body, headers in
             await log.add((path, body, headers))
-            return path == "/device-reinstate" ? (200, ["ra_sig": "R"]) : (200, ["reinstated": true])
+            return (200, ["key_token": "{\"op\":\"key\"}", "key_token_sig": "S"])
         }
-        let keyId = "key-id-0123456789"
-        let approval = try await DeviceMemory.tenantApproval(keyId: keyId, ledger: "community", tenant: "keybox", proof: ["id_token": "t"], enclave: enclave)
-        let reinstated = try await DeviceMemory.reinstate(approval: approval, keyId: keyId, raPath: "/device-reinstate",
-                                                   assertion: { "tok:" + String(data: $0, encoding: .utf8)!.prefix(8) }, relay: relay)
-        XCTAssertTrue(reinstated)
-        let a = await asked.calls
-        XCTAssertEqual(a.first?.0, "/attest/tenant/reinstate")
-        let ask = try JSONSerialization.jsonObject(with: a[0].1) as! [String: Any]
-        XCTAssertEqual(ask["id_token"] as? String, "t")
-        XCTAssertNil(ask["scope"], "a sign-in reinstatement names no Didit scope")
+        let token = try await DeviceMemory.keyToken(assertion: { "tok:" + String(data: $0, encoding: .utf8)! }, relay: relay)
+        XCTAssertEqual(token, ["key_token": "{\"op\":\"key\"}", "key_token_sig": "S"])
         let calls = await log.calls
-        XCTAssertEqual(calls.map(\.0), ["/device-reinstate", "/attest/reinstate"])
-        XCTAssertTrue(calls[0].2.isEmpty, "the RA co-sign needs no assertion")
-        let body = try JSONSerialization.jsonObject(with: calls[1].1) as! [String: Any]
-        XCTAssertEqual(body["ra_sig"] as? String, "R")
-        XCTAssertEqual((body["approval"] as? [String: Any])?["sig"] as? String, "E")
-        XCTAssertEqual(calls[1].2["X-Attest-Token"], "tok:" + String(data: calls[1].1, encoding: .utf8)!.prefix(8))
+        XCTAssertEqual(calls.map(\.0), ["/attest/key-token"])
+        XCTAssertEqual(calls[0].2["X-Attest-Token"], "tok:{}")
     }
 
     func testThumbprintsClearUsesTheSameTwoPartyStepsWithItsRelayRA() async throws {
@@ -51,19 +35,6 @@ final class DeviceMemoryTests: XCTestCase {
                                              raPath: "/ra/device-reinstate", assertion: { _ in "a" }, relay: relay)
             XCTFail("an approval for another key must not be sent")
         } catch is TwoListRefusal {}
-    }
-
-    func testADiditClearNamesTheClearScopeAndARefusalStopsBeforeTheRA() async throws {
-        let enclave: NotesClient.Enclave = { _, body in
-            XCTAssertEqual(body["scope"] as? String, "vau-money/devices/reinstate")
-            return (428, ["error": "A fresh verification is required", "code": "fresh_scan_required"])
-        }
-        do {
-            _ = try await DeviceMemory.tenantApproval(keyId: "key-id-0123456789", ledger: "community", tenant: "vau-money", proof: ["device_id": "d"], enclave: enclave)
-            XCTFail("expected a refusal")
-        } catch let r as TwoListRefusal {
-            XCTAssertEqual(r.status, 428); XCTAssertEqual(r.code, "fresh_scan_required")
-        }
     }
 
     func testIntegrityReportIsSentAsTheAssertedBytes() async throws {
