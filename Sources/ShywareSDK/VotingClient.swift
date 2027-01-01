@@ -426,14 +426,38 @@ public actor VotingClient {
     /// the relay's device memory trips then suspends the leaf on chain (tx 17). The relay's key
     /// token proves the key; the leaf goes to the enclave only, over Oblivious HTTP.
     public func bindThisDevice(userId: String, provider: AppAttestProvider, idToken: String) async throws {
+        deviceBinding = DeviceBinding(provider: provider, idToken: { idToken })
         guard provider.isSupported, let c = membershipCommitment(userId: userId) else { return }
         let bound = "\(Self.thumbprintRegistry).registry.bound.\(c)"
         if UserDefaults.standard.bool(forKey: bound) { return }
         guard try await membershipState(userId: userId).registered else { return }
-        try await DeviceMemory.bind(provider: provider, relay: DeviceMemory.relay(base: relayBase, headers: ["Authorization": "Bearer \(idToken)"], session: session),
-                                    ledger: Self.thumbprintRegistry, tenant: Self.thumbprintRegistry, commitment: c,
-                                    proof: try registryProof(userId: userId), enclave: try sealedEnclave())
+        try await bind(userId: userId, commitment: c, provider: provider, idToken: idToken)
         UserDefaults.standard.set(true, forKey: bound)
+    }
+
+    private func bind(userId: String, commitment: String, provider: AppAttestProvider, idToken: String) async throws {
+        try await DeviceMemory.bind(provider: provider, relay: DeviceMemory.relay(base: relayBase, headers: ["Authorization": "Bearer \(idToken)"], session: session),
+                                    ledger: Self.thumbprintRegistry, tenant: Self.thumbprintRegistry, commitment: commitment,
+                                    proof: try registryProof(userId: userId), enclave: try sealedEnclave())
+    }
+
+    /// How this phone's App Attest key is bound at registration (setDeviceBinding).
+    struct DeviceBinding {
+        let provider: AppAttestProvider
+        let idToken: () async throws -> String
+    }
+    private var deviceBinding: DeviceBinding?
+
+    /// The App Attest key and the signed-in account's ID token registration binds with. A phone
+    /// that supports App Attest registers only with its key bound (the relay refuses an unbound
+    /// key), so set this before verified(userId:) or a zk cast.
+    public func setDeviceBinding(provider: AppAttestProvider, idToken: @escaping @Sendable () async throws -> String) {
+        deviceBinding = DeviceBinding(provider: provider, idToken: idToken)
+    }
+
+    /// Thrown when a phone that supports App Attest would register without binding its key.
+    public struct DeviceBindingRequired: LocalizedError {
+        public var errorDescription: String? { "This phone's key must be bound before it registers" }
     }
 
     /// The person suspends their own devices (tx 17, reason owner): `suspend` those leaves, or every
@@ -478,6 +502,15 @@ public actor VotingClient {
         let a = try await enclaveClient.attestKey(userId: userId, deviceId: device.deviceId, secretHex: device.secretHex,
                                                   identityKeyHex: device.identityKeyHex, voterPubKeyHex: TenantBallot.pubHex(key),
                                                   pollId: scope)
+        // Bound first, as part of registering: the binding counts once this registration is
+        // published, so the phone is never registered and unbound. Where App Attest is
+        // unavailable there is no key to bind (and none the relay would trust).
+        if let binding = deviceBinding, binding.provider.isSupported {
+            try await bind(userId: userId, commitment: commitment, provider: binding.provider, idToken: try await binding.idToken())
+            UserDefaults.standard.set(true, forKey: "\(Self.thumbprintRegistry).registry.bound.\(commitment)")
+        } else if deviceBinding == nil, AppAttestProvider(storageKey: "shyware.appAttest.probe", registrationURL: nil).isSupported {
+            throw DeviceBindingRequired()
+        }
         let beacon = try await fetchBeacon()
         let envelope = try Membership.registration(secretHex: secret, key: key,
             enrollment: ScopeAttestation(identityHash: a.identityHash, signatureHex: Self.hex(a.signature), signedScope: scope),

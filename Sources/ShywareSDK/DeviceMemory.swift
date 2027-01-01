@@ -4,9 +4,10 @@
 // can suspend the key.
 //
 // On community tenants the suspension lives on the member registry (one suspension, two triggers):
-// the phone binds its App Attest key to its own registry leaf at the enclave (bindTenant: the
-// relay's signed key token, the leaf and the identity proof, over Oblivious HTTP, so the relay
-// never sees the leaf next to the key). A tripped bound key suspends the leaf on chain (tx 17),
+// the phone binds its App Attest key to its own registry leaf at the enclave as part of registering
+// (bindTenant: the relay's signed key token, the leaf and the identity proof, over Oblivious HTTP,
+// so the relay never sees the leaf next to the key). The relay refuses a key without a published
+// binding, as it refuses a suspended one. A tripped bound key suspends the leaf on chain (tx 17),
 // and only the registry's reinstatement puts it back (DeviceSuspension.reinstate, tx 19: the
 // enclave after the identity check plus the config's RA). Thumbprint's relay works the same way
 // on its own chain's registry (VotingClient.bindThisDevice, AppAttestProvider.completeDeviceReinstate).
@@ -88,7 +89,9 @@ public enum DeviceMemory {
     /// Binds this phone's key for a relay to its registry leaf (commitment) at the enclave. proof:
     /// the config's identity source for the registry (an id_token on sign-in tenants,
     /// TenantEnrollment.deviceProof plus voter_pub_key on Didit tenants and Thumbprint); enclave:
-    /// Oblivious HTTP (EnclaveTransport.enclave). One binding per key.
+    /// Oblivious HTTP (EnclaveTransport.enclave). One binding per key. Sent as part of registering,
+    /// before the registration is sent: the binding counts once the registration is published, and
+    /// the relay refuses the key until then, so a registered phone is never left unbound.
     public static func bind(provider: AppAttestProvider, relay: Relay, ledger: String, tenant: String, commitment: String,
                             proof: [String: Any], enclave: NotesClient.Enclave) async throws {
         try await provider.attestKey()
@@ -97,7 +100,7 @@ public enum DeviceMemory {
         body["ledger"] = ledger; body["tenant"] = tenant; body["commitment"] = commitment
         for (k, v) in token { body[k] = v }
         let (code, out) = try await enclave("/membership/bind", body)
-        guard (200..<300).contains(code), out["bound"] as? Bool == true else { throw TwoListRefusal(status: code, body: out) }
+        guard (200..<300).contains(code), out["bound"] as? Bool == true || out["pending"] as? Bool == true else { throw TwoListRefusal(status: code, body: out) }
     }
 
     /// bind, for a community tenant's relay at ledgerBase.

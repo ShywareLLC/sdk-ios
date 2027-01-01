@@ -134,6 +134,15 @@ public final class NotesWallet: @unchecked Sendable {
             return
         }
         if UserDefaults.standard.bool(forKey: published) { isSuspended = true; return }
+        // Bound first, as part of registering: the relay refuses a key without a published
+        // binding, so a registered phone is never left unbound. Where App Attest is unavailable
+        // there is no key to bind.
+        let provider = DeviceMemory.provider(ledgerBase: "\(apiBase)\(prefix)")
+        if provider.isSupported {
+            try await DeviceMemory.bindTenant(provider: provider, ledgerBase: "\(apiBase)\(prefix)", ledger: ledger, tenant: tenant,
+                                              commitment: leaf, proof: try suspensionProof(), enclave: enclave)
+            UserDefaults.standard.set(true, forKey: "\(tenant).registry.bound.\(leaf)")
+        }
         let key = TenantEnrollment.newDeviceKey()
         let enrollment = try await gate.attestScope(device: device, devicePubHex: key.pubHex,
                                                     scope: try Membership.registrationScope(commitment: leaf, tenant: tenant), ledger: ledger)
@@ -187,9 +196,9 @@ public final class NotesWallet: @unchecked Sendable {
         isSuspended = false
     }
 
-    /// Binds this phone's App Attest key to its leaf at the enclave, so a tripped key suspends the
-    /// leaf on the registry. Best effort: where App Attest is unavailable the key stays unbound and
-    /// the relay keeps it write-only if it trips.
+    /// Binds this phone's App Attest key to its published leaf at the enclave (a leaf registered
+    /// before binding was part of registering), so a tripped key suspends the leaf on the
+    /// registry. Until it is bound the relay refuses the key; retried at the next connect.
     private func bindThisDevice(leaf: String) async {
         let provider = DeviceMemory.provider(ledgerBase: "\(apiBase)\(prefix)")
         guard provider.isSupported, let proof = try? suspensionProof() else { return }

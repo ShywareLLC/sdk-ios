@@ -303,13 +303,16 @@ are ignored. A hooked app can lie in this report: it catches tweaks that don't
 hide. The relay's memory of each key (assertion counter, accounts per key) and a
 Didit scan cover the rest. Simulator and debug builds send no signals or hash.
 A suspension is the member registry's, whoever triggered it, on Thumbprint's chain
-and on every community tenant. After its leaf lands, the phone binds its App Attest key
-to that leaf at the enclave (`DeviceMemory.bind`: the relay's signed key token from
+and on every community tenant. Registering binds first: the phone binds its App Attest
+key to its leaf at the enclave (`DeviceMemory.bind`: the relay's signed key token from
 `POST /attest/key-token`, the leaf and the identity proof, over Oblivious HTTP, so the
-relay never sees the leaf next to the key; `VotingClient.bindThisDevice` on Thumbprint,
-`DeviceMemory.bindTenant` on tenants). A tripped bound key suspends the leaf on chain
-(tx 17, signed by the enclave, broadcast by the relay); an unbound key stays write-only
-at the relay. `DeviceSuspension.suspend` (Thumbprint: `VotingClient.suspendDevices`) is
+relay never sees the leaf next to the key), then sends the registration. On Thumbprint
+set `VotingClient.setDeviceBinding(provider:idToken:)` first (a phone that supports App
+Attest won't register without it, `DeviceBindingRequired`); tenants bind in
+`NotesWallet.connect` (`DeviceMemory.bindTenant`). The binding counts once the
+registration is published, and the relay refuses a key without one, as it refuses a
+suspended key: write-only never admits either. A tripped bound key suspends the leaf on
+chain (tx 17, signed by the enclave, broadcast by the relay). `DeviceSuspension.suspend` (Thumbprint: `VotingClient.suspendDevices`) is
 the person's own suspension, and reinstatement the one way back for both (tx 19): the
 enclave signs after the identity check, the config's RA co-signs once, and the tx is
 posted (`DeviceSuspension.finish`). On Thumbprint the identity check is a fresh Didit scan
